@@ -26,6 +26,30 @@ To install Go, visit [this link](https://golang.org/dl/).
 ## Usage
 Before using MSAL Go, you will need to [register your application with the Microsoft identity platform](https://docs.microsoft.com/azure/active-directory/develop/quickstart-v2-register-an-app).
 
+### Certificate credentials
+
+Upload the public certificate to the confidential application's registration. Keep the matching private key in a protected, unencrypted PEM file (PKCS#8 `PRIVATE KEY`, SEC1 `EC PRIVATE KEY`, or PKCS#1 `RSA PRIVATE KEY`). The existing APIs accept RSA certificates and ECDSA certificates on the named P-256, P-384, or P-521 curves:
+
+```go
+pemData, err := os.ReadFile("client.pem")
+if err != nil {
+    // handle error
+}
+certs, key, err := confidential.CertFromPEM(pemData, "")
+if err != nil {
+    // handle error
+}
+cred, err := confidential.NewCredFromCert(certs, key)
+if err != nil {
+    // handle error
+}
+client, err := confidential.New("https://login.microsoftonline.com/your_tenant", "client_id", cred)
+```
+
+The library selects ES256, ES384, or ES512 from the certificate's named curve and sends its SHA-256 leaf-certificate thumbprint in `x5t#S256` (unpadded base64url). RSA assertion behavior remains unchanged. Pass `confidential.WithX5C()` to `confidential.New` only when the identity provider requires the leaf-first certificate chain for subject-name/issuer authentication. ECDH-only certificates cannot sign assertions. Register and test the public certificate with your identity provider before deploying the private key.
+
+To opt into the live P-256 credential test, set `MSAL_GO_EC_TENANT_ID`, `MSAL_GO_EC_CLIENT_ID`, `MSAL_GO_EC_SCOPE` (a registered resource's `/.default` scope), and `MSAL_GO_EC_PEM_FILE` (path to the matching certificate and key), then run `go test ./apps/confidential -run '^TestLiveECDSACertificateAssertion$' -v`. With none set, the test skips; partial configuration fails. Do not check private keys into source control.
+
 ### Acquiring Tokens
 
 Acquiring tokens with MSAL Go follows this general pattern. There might be some slight differences for other token acquisition flows. Here is a basic example:

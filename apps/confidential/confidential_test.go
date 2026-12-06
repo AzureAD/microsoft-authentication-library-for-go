@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto"
 	"crypto/rsa"
+	"crypto/sha1" // #nosec G505 -- the legacy RSA x5t header identifies the certificate by SHA-1.
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -877,6 +879,17 @@ func TestNewCredFromCert(t *testing.T) {
 					}
 					if !tk.Valid {
 						t.Fatal("token not valid")
+					}
+					thumbKey := "x5t#S256"
+					digest := sha256.Sum256(cred.cert.Raw)
+					expectedThumb := base64.StdEncoding.EncodeToString(digest[:])
+					if file.testAuthority != fakeAuthority {
+						thumbKey = "x5t"
+						legacyDigest := sha1.Sum(cred.cert.Raw) // #nosec G401 -- assert the legacy x5t identifier, not the signature hash.
+						expectedThumb = base64.StdEncoding.EncodeToString(legacyDigest[:])
+					}
+					if got := tk.Header[thumbKey]; got != expectedThumb {
+						t.Fatalf("%s = %v; want %s", thumbKey, got, expectedThumb)
 					}
 					// x5c header should be set iff the sendX5c is true
 					if x5c, ok := tk.Header["x5c"]; ok != sendX5c {

@@ -14,6 +14,7 @@ package accesstokens
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 
 	/* #nosec */
 	"crypto/sha1"
@@ -128,17 +129,40 @@ func (c *Credential) JWT(ctx context.Context, authParams authority.AuthParams) (
 
 	var signingMethod jwt.SigningMethod = jwt.SigningMethodPS256
 	thumbprintKey := "x5t#S256"
+	isEC := false
 
 	if isADFSorDSTS {
 		signingMethod = jwt.SigningMethodRS256
 		thumbprintKey = "x5t"
 	}
+	if key, ok := c.Key.(*ecdsa.PrivateKey); ok {
+		isEC = true
+		certKey, ok := c.Cert.PublicKey.(*ecdsa.PublicKey)
+		if !ok || !key.PublicKey.Equal(certKey) {
+			return "", fmt.Errorf("EC private key doesn't match certificate")
+		}
+		switch certKey.Curve.Params().Name {
+		case "P-256":
+			signingMethod = jwt.SigningMethodES256
+		case "P-384":
+			signingMethod = jwt.SigningMethodES384
+		case "P-521":
+			signingMethod = jwt.SigningMethodES512
+		default:
+			return "", fmt.Errorf("unsupported EC certificate curve")
+		}
+		thumbprintKey = "x5t#S256"
+	}
 
 	token := jwt.NewWithClaims(signingMethod, claims)
+	encodedThumbprint := base64.StdEncoding.EncodeToString(thumbprint(c.Cert, signingMethod.Alg()))
+	if isEC {
+		encodedThumbprint = base64.RawURLEncoding.EncodeToString(thumbprint(c.Cert, signingMethod.Alg()))
+	}
 	token.Header = map[string]interface{}{
 		"alg":         signingMethod.Alg(),
 		"typ":         "JWT",
-		thumbprintKey: base64.StdEncoding.EncodeToString(thumbprint(c.Cert, signingMethod.Alg())),
+		thumbprintKey: encodedThumbprint,
 	}
 
 	if authParams.SendX5C {

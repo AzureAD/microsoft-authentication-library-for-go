@@ -12,8 +12,10 @@ package confidential
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
@@ -128,6 +130,15 @@ func CertFromPEM(pemData []byte, password string) ([]*x509.Certificate, crypto.P
 			if err != nil {
 				return nil, nil, fmt.Errorf("could not decode private key: %v", err)
 			}
+		case "EC PRIVATE KEY":
+			if priv != nil {
+				return nil, nil, errors.New("found multiple private key blocks")
+			}
+			var err error
+			priv, err = x509.ParseECPrivateKey(block.Bytes)
+			if err != nil {
+				return nil, nil, fmt.Errorf("could not decode private key: %v", err)
+			}
 		}
 		pemData = rest
 	}
@@ -199,21 +210,56 @@ func NewCredFromAssertionCallback(callback func(context.Context, AssertionReques
 	return Credential{assertionCallback: callback}
 }
 
-// NewCredFromCert creates a Credential from a certificate or chain of certificates and an RSA private key
+// NewCredFromCert creates a Credential from a certificate or chain of certificates and an RSA or ECDSA private key
 // as returned by [CertFromPEM].
 func NewCredFromCert(certs []*x509.Certificate, key crypto.PrivateKey) (Credential, error) {
 	cred := Credential{key: key}
-	k, ok := key.(*rsa.PrivateKey)
-	if !ok {
-		return cred, errors.New("key must be an RSA key")
+	switch k := key.(type) {
+	case *rsa.PrivateKey:
+		if k == nil {
+			return cred, errors.New("private key is nil")
+		}
+	case *ecdsa.PrivateKey:
+		if k == nil || k.Curve == nil || k.X == nil || k.Y == nil || k.D == nil {
+			return cred, errors.New("invalid ECDSA private key")
+		}
+		if k.D.Sign() <= 0 {
+			return cred, errors.New("invalid ECDSA private key scalar")
+		}
+		// ECDH derives the public point from the private scalar on a supported NIST curve.
+		private, err := k.ECDH()
+		if err != nil {
+			return cred, fmt.Errorf("invalid ECDSA private key: %w", err)
+		}
+		public, err := k.PublicKey.ECDH()
+		if err != nil || !private.PublicKey().Equal(public) {
+			return cred, errors.New("ECDSA private key doesn't match its public key")
+		}
+	default:
+		return cred, errors.New("key must be an RSA or ECDSA key")
 	}
 	for _, cert := range certs {
 		if cert == nil {
 			// not returning an error here because certs may still contain a sufficient cert/key pair
 			continue
 		}
-		certKey, ok := cert.PublicKey.(*rsa.PublicKey)
-		if ok && k.E == certKey.E && k.N.Cmp(certKey.N) == 0 {
+		matches := false
+		switch k := key.(type) {
+		case *rsa.PrivateKey:
+			if certKey, ok := cert.PublicKey.(*rsa.PublicKey); ok {
+				matches = k.E == certKey.E && k.N.Cmp(certKey.N) == 0
+			}
+		case *ecdsa.PrivateKey:
+			if certKey, ok := cert.PublicKey.(*ecdsa.PublicKey); ok {
+				matches = k.PublicKey.Equal(certKey)
+				if matches {
+					if err := validateECDSACertificate(cert); err != nil {
+						return cred, err
+					}
+				}
+			}
+		}
+		if matches {
 			// We know this is the signing cert because its public key matches the given private key.
 			// This cert must be first in x5c.
 			cred.cert = cert
@@ -226,6 +272,48 @@ func NewCredFromCert(certs []*x509.Certificate, key crypto.PrivateKey) (Credenti
 		return cred, errors.New("key doesn't match any certificate")
 	}
 	return cred, nil
+}
+
+// validateECDSACertificate checks the named curve in the certificate's SPKI,
+// rather than inferring an algorithm from key size or the private key.
+func validateECDSACertificate(cert *x509.Certificate) error {
+	if cert.KeyUsage&x509.KeyUsageKeyAgreement != 0 &&
+		cert.KeyUsage&(x509.KeyUsageDigitalSignature|x509.KeyUsageContentCommitment) == 0 {
+		return errors.New("EC certificate permits key agreement but not signing")
+	}
+	var spki struct {
+		Algorithm struct {
+			Algorithm  asn1.ObjectIdentifier
+			Parameters asn1.RawValue
+		}
+		PublicKey asn1.BitString
+	}
+	rest, err := asn1.Unmarshal(cert.RawSubjectPublicKeyInfo, &spki)
+	if err != nil || len(rest) != 0 {
+		return errors.New("invalid EC certificate public key encoding")
+	}
+	if !spki.Algorithm.Algorithm.Equal(asn1.ObjectIdentifier{1, 2, 840, 10045, 2, 1}) {
+		return errors.New("invalid EC certificate public key algorithm")
+	}
+	var oid asn1.ObjectIdentifier
+	rest, err = asn1.Unmarshal(spki.Algorithm.Parameters.FullBytes, &oid)
+	if err != nil || len(rest) != 0 {
+		return errors.New("EC certificate must use a named curve")
+	}
+	curves := map[string]string{
+		"1.2.840.10045.3.1.7": "P-256",
+		"1.3.132.0.34":        "P-384",
+		"1.3.132.0.35":        "P-521",
+	}
+	curveName, supported := curves[oid.String()]
+	if !supported {
+		return fmt.Errorf("unsupported EC certificate curve %s", oid)
+	}
+	certKey := cert.PublicKey.(*ecdsa.PublicKey)
+	if certKey.Curve == nil || certKey.Curve.Params().Name != curveName {
+		return errors.New("EC certificate named curve doesn't match public key")
+	}
+	return nil
 }
 
 // TokenProviderParameters is the authentication parameters passed to token providers
