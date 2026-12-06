@@ -16,6 +16,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/rsa"
 
 	/* #nosec */
 	"crypto/sha1"
@@ -131,7 +132,8 @@ func (c *Credential) JWT(ctx context.Context, authParams authority.AuthParams) (
 	var signingMethod jwt.SigningMethod = jwt.SigningMethodPS256
 	thumbprintKey := "x5t#S256"
 	encoding := base64.StdEncoding // preserve the existing RSA thumbprint encoding
-	if key, ok := c.Key.(*ecdsa.PrivateKey); ok {
+	switch key := c.Key.(type) {
+	case *ecdsa.PrivateKey:
 		encoding = base64.RawURLEncoding
 		certKey, ok := c.Cert.PublicKey.(*ecdsa.PublicKey)
 		if !ok || !key.PublicKey.Equal(certKey) {
@@ -147,9 +149,20 @@ func (c *Credential) JWT(ctx context.Context, authParams authority.AuthParams) (
 		default:
 			return "", fmt.Errorf("unsupported EC certificate curve")
 		}
-	} else if isADFSorDSTS {
-		signingMethod = jwt.SigningMethodRS256
-		thumbprintKey = "x5t"
+	case *rsa.PrivateKey:
+		if isADFSorDSTS {
+			signingMethod = jwt.SigningMethodRS256
+			thumbprintKey = "x5t"
+		}
+	case crypto.Signer:
+		var err error
+		signingMethod, err = MLDSAMethod(c.Cert, key)
+		if err != nil {
+			return "", err
+		}
+		encoding = base64.RawURLEncoding
+	default:
+		return "", fmt.Errorf("unsupported certificate signing key %T", c.Key)
 	}
 
 	token := jwt.NewWithClaims(signingMethod, claims)
