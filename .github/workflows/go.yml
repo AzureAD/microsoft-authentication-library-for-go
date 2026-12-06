@@ -52,6 +52,69 @@ jobs:
           path: ${{ runner.temp }}/mldsa-consumer/evidence.json
           if-no-files-found: error
 
+  symcrypt-consumer:
+    name: SymCrypt ${{ matrix.os }} x64 external consumer (Go 1.27)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, ubuntu-24.04]
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      REVIEWED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.27.x'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.x'
+          package-manager-cache: false
+      - name: Bind independent verifier
+        run: '"MSAL_GO_MLDSA_NODE=$(node -p ''process.execPath'')" >> $env:GITHUB_ENV'
+      - name: Verify ordinary MSAL without cgo or any native assets
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go build ./apps/...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go test -short -run 'Test(ECDSA|RSA|CertFromPEM)' ./apps/confidential
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python .github/scripts/mldsa_consumer.py "$env:REVIEWED_SHA" "$env:RUNNER_TEMP/default-consumer"
+      - name: Provision pinned Windows test inputs
+        if: runner.os == 'Windows'
+        run: .\.github\scripts\setup_symcrypt_test.ps1
+      - name: Provision pinned Linux test inputs
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash .github/scripts/setup_symcrypt_linux_test.sh
+      - name: Test native key ownership
+        working-directory: symcrypt
+        run: go test -race -count=1 ./...
+      - name: Verify genuinely incapable Go public-key runtime fails closed
+        working-directory: symcrypt
+        env:
+          GOFIPS140: v1.0.0
+        run: go test -tags msal_incapable -run '^TestUnavailableGoPublicKey$' -v -count=1 .
+      - name: Build a validation-only bundle and consume its library, headers and modules
+        run: python .github/scripts/mldsa_consumer.py "$env:REVIEWED_SHA" "$env:RUNNER_TEMP/symcrypt-consumer" --symcrypt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: symcrypt-go-${{ matrix.os }}-evidence
+          path: |
+            ${{ runner.temp }}/symcrypt-consumer/evidence.json
+            ${{ runner.temp }}/default-consumer/evidence.json
+          if-no-files-found: error
+
   build:
     name: Build
 
