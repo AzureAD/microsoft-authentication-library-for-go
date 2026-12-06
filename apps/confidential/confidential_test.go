@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto"
 	"crypto/rsa"
+	"crypto/sha1" // #nosec G505 -- the legacy RSA x5t header identifies the certificate by SHA-1.
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -432,20 +434,24 @@ func TestAcquireTokenOnBehalfOfProactiveRefreshUsesDelegatedGrant(t *testing.T) 
 	}
 }
 
+func checkAssertionRequest(t *testing.T, ctx context.Context, opts AssertionRequestOptions) {
+	t.Helper()
+	if ctx.Value(contextKey{}) != true {
+		t.Fatal("callback received unexpected context")
+	}
+	if opts.ClientID != fakeClientID {
+		t.Fatalf("unexpected client ID %q", opts.ClientID)
+	}
+	if opts.TokenEndpoint != fakeTokenEndpoint {
+		t.Fatalf("unexpected token endpoint %q", opts.TokenEndpoint)
+	}
+}
+
 func TestAcquireTokenByAssertionCallback(t *testing.T) {
 	calls := 0
-	key := contextKey{}
-	ctx := context.WithValue(context.Background(), key, true)
+	ctx := context.WithValue(context.Background(), contextKey{}, true)
 	getAssertion := func(c context.Context, o AssertionRequestOptions) (string, error) {
-		if v := c.Value(key); v == nil || !v.(bool) {
-			t.Fatal("callback received unexpected context")
-		}
-		if o.ClientID != fakeClientID {
-			t.Fatalf(`unexpected client ID "%s"`, o.ClientID)
-		}
-		if o.TokenEndpoint != fakeTokenEndpoint {
-			t.Fatalf(`unexpected token endpoint "%s"`, o.TokenEndpoint)
-		}
+		checkAssertionRequest(t, c, o)
 		calls++
 		if calls < 4 {
 			return "assertion", nil
@@ -456,6 +462,13 @@ func TestAcquireTokenByAssertionCallback(t *testing.T) {
 	client, err := fakeClient(accesstokens.TokenResponse{}, cred, fakeAuthority)
 	if err != nil {
 		t.Fatal(err)
+	}
+	sent := 0
+	client.base.Token.AccessTokens.(*fake.AccessTokens).ValidateAssertion = func(s string) {
+		if s != "assertion" {
+			t.Fatal("callback assertion was changed")
+		}
+		sent++
 	}
 	for i := 0; i < 3; i++ {
 		if calls != i {
@@ -469,6 +482,9 @@ func TestAcquireTokenByAssertionCallback(t *testing.T) {
 	_, err = client.AcquireTokenByCredential(ctx, tokenScope)
 	if err == nil || err.Error() != "expected error" {
 		t.Fatalf("expected an error from the callback, got %v", err)
+	}
+	if sent != 3 {
+		t.Fatalf("expected three unchanged assertions and no send after failure, got %d", sent)
 	}
 }
 
@@ -877,6 +893,17 @@ func TestNewCredFromCert(t *testing.T) {
 					}
 					if !tk.Valid {
 						t.Fatal("token not valid")
+					}
+					thumbKey := "x5t#S256"
+					digest := sha256.Sum256(cred.cert.Raw)
+					expectedThumb := base64.StdEncoding.EncodeToString(digest[:])
+					if file.testAuthority != fakeAuthority {
+						thumbKey = "x5t"
+						legacyDigest := sha1.Sum(cred.cert.Raw) // #nosec G401 -- assert the legacy x5t identifier, not the signature hash.
+						expectedThumb = base64.StdEncoding.EncodeToString(legacyDigest[:])
+					}
+					if got := tk.Header[thumbKey]; got != expectedThumb {
+						t.Fatalf("%s = %v; want %s", thumbKey, got, expectedThumb)
 					}
 					// x5c header should be set iff the sendX5c is true
 					if x5c, ok := tk.Header["x5c"]; ok != sendX5c {
