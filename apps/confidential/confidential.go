@@ -13,14 +13,17 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/rsa"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 
 	"github.com/AzureAD/microsoft-authentication-library-for-go/apps/cache"
@@ -94,6 +97,7 @@ const (
 func CertFromPEM(pemData []byte, password string) ([]*x509.Certificate, crypto.PrivateKey, error) {
 	var certs []*x509.Certificate
 	var priv crypto.PrivateKey
+	var encryptedPKCS8 bool
 	for {
 		block, rest := pem.Decode(pemData)
 		if block == nil {
@@ -111,6 +115,8 @@ func CertFromPEM(pemData []byte, password string) ([]*x509.Certificate, crypto.P
 				return nil, nil, fmt.Errorf("block labelled 'CERTIFICATE' could not be parsed by x509: %v", err)
 			}
 			certs = append(certs, cert)
+		case "ENCRYPTED PRIVATE KEY":
+			encryptedPKCS8 = true
 		case "PRIVATE KEY":
 			if priv != nil {
 				return nil, nil, errors.New("found multiple private key blocks")
@@ -119,7 +125,19 @@ func CertFromPEM(pemData []byte, password string) ([]*x509.Certificate, crypto.P
 			var err error
 			priv, err = x509.ParsePKCS8PrivateKey(block.Bytes)
 			if err != nil {
-				return nil, nil, fmt.Errorf("could not decode private key: %v", err)
+				// Older x509 versions report only an unknown OID. Inspect the
+				// algorithm identifier for diagnostics, never the key material.
+				var info struct {
+					Version   int
+					Algorithm pkix.AlgorithmIdentifier
+				}
+				if _, parseErr := asn1.Unmarshal(block.Bytes, &info); parseErr == nil {
+					switch info.Algorithm.Algorithm.String() {
+					case "2.16.840.1.101.3.4.3.17", "2.16.840.1.101.3.4.3.18", "2.16.840.1.101.3.4.3.19":
+						return nil, nil, fmt.Errorf("ML-DSA requires a capable Go 1.27+ runtime and seed-only PKCS#8: %w", err)
+					}
+				}
+				return nil, nil, fmt.Errorf("could not decode private key: %w", err)
 			}
 		case "RSA PRIVATE KEY":
 			if priv != nil {
@@ -148,6 +166,9 @@ func CertFromPEM(pemData []byte, password string) ([]*x509.Certificate, crypto.P
 	}
 
 	if priv == nil {
+		if encryptedPKCS8 {
+			return nil, nil, errors.New("encrypted PKCS#8 private keys are not supported")
+		}
 		return nil, nil, fmt.Errorf("no private key found")
 	}
 
@@ -210,8 +231,9 @@ func NewCredFromAssertionCallback(callback func(context.Context, AssertionReques
 	return Credential{assertionCallback: callback}
 }
 
-// NewCredFromCert creates a Credential from a certificate or chain of certificates and an RSA or ECDSA private key
-// as returned by [CertFromPEM].
+// NewCredFromCert creates a Credential from a certificate or chain and its RSA,
+// ECDSA or ML-DSA private key. ML-DSA requires Go 1.27+ and accepts a crypto.Signer
+// whose Public method returns the corresponding native ML-DSA public key.
 func NewCredFromCert(certs []*x509.Certificate, key crypto.PrivateKey) (Credential, error) {
 	cred := Credential{key: key}
 	switch k := key.(type) {
@@ -235,8 +257,19 @@ func NewCredFromCert(certs []*x509.Certificate, key crypto.PrivateKey) (Credenti
 		if err != nil || !private.PublicKey().Equal(public) {
 			return cred, errors.New("ECDSA private key doesn't match its public key")
 		}
+	case nil:
+		return cred, errors.New("missing private key")
+	case ed25519.PrivateKey:
+		return cred, errors.New("Ed25519 certificate assertions are not supported")
+	case crypto.Signer:
+		if v := reflect.ValueOf(k); v.Kind() == reflect.Pointer && v.IsNil() {
+			return cred, errors.New("private key is nil")
+		}
+		if !accesstokens.IsMLDSAPublicKey(k.Public()) {
+			return cred, errors.New("unsupported signing key; ML-DSA requires a native Go 1.27+ public key")
+		}
 	default:
-		return cred, errors.New("key must be an RSA or ECDSA key")
+		return cred, errors.New("key must be an RSA, ECDSA or ML-DSA signing key")
 	}
 	for _, cert := range certs {
 		if cert == nil {
@@ -258,6 +291,8 @@ func NewCredFromCert(certs []*x509.Certificate, key crypto.PrivateKey) (Credenti
 					}
 				}
 			}
+		case crypto.Signer:
+			matches = accesstokens.MLDSAMethod(cert, k) != nil
 		}
 		if matches {
 			// We know this is the signing cert because its public key matches the given private key.
