@@ -499,6 +499,98 @@ func TestIMDSAcquireTokenReturnsTokenSuccess(t *testing.T) {
 	}
 }
 
+func TestAcquireTokenForceRefresh(t *testing.T) {
+	for _, source := range []Source{DefaultToIMDS, AppService, CloudShell, AzureML} {
+		t.Run(string(source), func(t *testing.T) {
+			setEnvVars(t, source)
+			for _, tt := range []struct {
+				name         string
+				forceRefresh bool
+				claims       string
+				fail         bool
+			}{
+				{name: "false uses cache"},
+				{name: "true bypasses cache", forceRefresh: true},
+				{name: "false preserves claims bypass", claims: `{"access_token":{}}`},
+				{name: "true with claims", forceRefresh: true, claims: `{"access_token":{}}`},
+				{name: "failure preserves cache", forceRefresh: true, fail: true},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					testAcquireTokenForceRefresh(t, tt.forceRefresh, tt.claims, tt.fail)
+				})
+			}
+		})
+	}
+}
+
+func testAcquireTokenForceRefresh(t *testing.T, forceRefresh bool, claims string, fail bool) {
+	t.Helper()
+	before := cacheManager
+	t.Cleanup(func() { cacheManager = before })
+	cacheManager = storage.New(nil)
+	mockClient := mock.NewClient()
+	mockClient.AppendResponse(mock.WithBody(mock.GetAccessTokenBody("cached", "", "", "", 3600, 0)))
+	client, err := New(SystemAssigned(), WithHTTPClient(mockClient), WithRetryPolicyDisabled())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := client.AcquireToken(ctx, resourceDefaultSuffix); err != nil {
+		t.Fatal(err)
+	}
+	cached, err := client.AcquireToken(ctx, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached.AccessToken != "cached" || cached.Metadata.TokenSource != TokenSourceCache {
+		t.Fatalf("expected cached token, got %+v", cached)
+	}
+
+	status, body := http.StatusOK, mock.GetAccessTokenBody("fresh", "", "", "", 3600, 0)
+	if fail {
+		status, body = http.StatusBadRequest, []byte(`{"error":"invalid_request","error_description":"refresh failed"}`)
+	}
+	calls := 0
+	mockClient.AppendResponse(mock.WithHTTPStatusCode(status), mock.WithBody(body),
+		mock.WithCallback(func(req *http.Request) {
+			calls++
+			if err := req.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := req.Form["force_refresh"]; ok {
+				t.Fatal("force_refresh must not be sent to the managed identity service")
+			}
+			if got := req.Form.Get("resource"); got != resource {
+				t.Fatalf("resource = %q, want %q", got, resource)
+			}
+		}))
+	result, err := client.AcquireToken(ctx, resourceDefaultSuffix, WithForceRefresh(forceRefresh), WithClaims(claims))
+	wantToken, wantSource, wantCalls := "cached", TokenSourceCache, 0
+	if forceRefresh || claims != "" {
+		wantCalls = 1
+		if !fail {
+			wantToken, wantSource = "fresh", TokenSourceIdentityProvider
+		}
+	}
+	if fail {
+		if err == nil || result.AccessToken != "" {
+			t.Fatalf("expected refresh error without cached fallback, got %+v, error %v", result, err)
+		}
+	} else if err != nil || result.AccessToken != wantToken || result.Metadata.TokenSource != wantSource {
+		t.Fatalf("expected %q from %v, got %+v, error %v", wantToken, wantSource, result, err)
+	}
+	if calls != wantCalls {
+		t.Fatalf("endpoint calls = %d, want %d", calls, wantCalls)
+	}
+	cached, err = client.AcquireToken(ctx, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached.AccessToken != wantToken || cached.Metadata.TokenSource != TokenSourceCache {
+		t.Fatalf("expected %q cached after acquisition, got %+v", wantToken, cached)
+	}
+}
+
 func TestInvalidJsonErrReturnOnAcquireToken(t *testing.T) {
 	resource := "https://resource/.default"
 	miType := SystemAssigned()

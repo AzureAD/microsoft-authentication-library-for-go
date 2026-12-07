@@ -665,6 +665,7 @@ type acquireTokenSilentOptions struct {
 	account            Account
 	claims, tenantID   string
 	clientClaims       string
+	forceRefresh       bool
 	authnScheme        AuthenticationScheme
 	cacheKeyComponents map[string]string
 }
@@ -699,7 +700,7 @@ func WithSilentAccount(account Account) interface {
 
 // AcquireTokenSilent acquires a token from either the cache or using a refresh token.
 //
-// Options: [WithClaims], [WithClaimsFromClient], [WithSilentAccount], [WithTenantID]
+// Options: [WithClaims], [WithClaimsFromClient], [WithForceRefresh], [WithSilentAccount], [WithTenantID]
 func (cca Client) AcquireTokenSilent(ctx context.Context, scopes []string, opts ...AcquireSilentOption) (AuthResult, error) {
 	o := acquireTokenSilentOptions{}
 	if err := options.ApplyOptions(&o, opts); err != nil {
@@ -725,6 +726,7 @@ func (cca Client) AcquireTokenSilent(ctx context.Context, scopes []string, opts 
 		AuthnScheme:        o.authnScheme,
 		Claims:             o.claims,
 		ClientClaims:       o.clientClaims,
+		ForceRefresh:       o.forceRefresh,
 		CacheKeyComponents: o.cacheKeyComponents,
 	}
 
@@ -859,26 +861,36 @@ type AcquireByCredentialOption interface {
 	acquireByCredOption()
 }
 
-// WithForceRefresh skips the access token cache lookup for an [AcquireTokenByCredential] call
-// when forceRefresh is true. A successful acquisition is cached normally. An acquisition error
-// is returned rather than a cached token. False preserves the default cache behavior, including
-// the cache bypass caused by [WithClaims].
+// WithForceRefresh skips the access token cache lookup for a [Client.AcquireTokenByCredential],
+// [Client.AcquireTokenSilent], or [Client.AcquireTokenOnBehalfOf] call when forceRefresh is true.
+// Silent acquisition attempts to redeem the cached refresh token. A successful acquisition is
+// cached normally. An acquisition error is returned rather than a cached token. False preserves
+// the default cache behavior, including the cache bypass caused by [WithClaims] on credential
+// and on-behalf-of calls. Silent acquisition continues to reject [WithClaims].
 //
 // This option does not change claims or send a force_refresh parameter to the authority.
 // With a credential created by [NewCredFromTokenProvider], it invokes the provider but does not
 // bypass any cache maintained by that provider. It does not invalidate caches in other libraries.
 func WithForceRefresh(forceRefresh bool) interface {
 	AcquireByCredentialOption
+	AcquireSilentOption
+	AcquireOnBehalfOfOption
 	options.CallOption
 } {
 	return struct {
 		AcquireByCredentialOption
+		AcquireSilentOption
+		AcquireOnBehalfOfOption
 		options.CallOption
 	}{
 		CallOption: options.NewCallOption(
 			func(a any) error {
 				switch t := a.(type) {
 				case *acquireTokenByCredentialOptions:
+					t.forceRefresh = forceRefresh
+				case *acquireTokenSilentOptions:
+					t.forceRefresh = forceRefresh
+				case *acquireTokenOnBehalfOfOptions:
 					t.forceRefresh = forceRefresh
 				default:
 					return fmt.Errorf("unexpected options type %T", a)
@@ -944,6 +956,7 @@ func (cca Client) AcquireTokenByCredential(ctx context.Context, scopes []string,
 type acquireTokenOnBehalfOfOptions struct {
 	claims, tenantID   string
 	clientClaims       string
+	forceRefresh       bool
 	cacheKeyComponents map[string]string
 }
 
@@ -955,7 +968,7 @@ type AcquireOnBehalfOfOption interface {
 // AcquireTokenOnBehalfOf acquires a security token for an app using middle tier apps access token.
 // Refer https://docs.microsoft.com/en-us/azure/active-directory/develop/v2-oauth2-on-behalf-of-flow.
 //
-// Options: [WithClaims], [WithClaimsFromClient], [WithTenantID]
+// Options: [WithClaims], [WithClaimsFromClient], [WithForceRefresh], [WithTenantID]
 func (cca Client) AcquireTokenOnBehalfOf(ctx context.Context, userAssertion string, scopes []string, opts ...AcquireOnBehalfOfOption) (AuthResult, error) {
 	o := acquireTokenOnBehalfOfOptions{}
 	if err := options.ApplyOptions(&o, opts); err != nil {
@@ -966,6 +979,7 @@ func (cca Client) AcquireTokenOnBehalfOf(ctx context.Context, userAssertion stri
 		UserAssertion:      userAssertion,
 		Claims:             o.claims,
 		ClientClaims:       o.clientClaims,
+		ForceRefresh:       o.forceRefresh,
 		Credential:         cca.cred,
 		TenantID:           o.tenantID,
 		CacheKeyComponents: o.cacheKeyComponents,

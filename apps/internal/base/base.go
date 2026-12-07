@@ -83,6 +83,7 @@ type AcquireTokenOnBehalfOfParameters struct {
 	Scopes             []string
 	Claims             string
 	ClientClaims       string
+	ForceRefresh       bool
 	Credential         *accesstokens.Credential
 	TenantID           string
 	UserAssertion      string
@@ -491,6 +492,7 @@ func (b Client) AcquireTokenOnBehalfOf(ctx context.Context, onBehalfOfParams Acq
 		TenantID:           onBehalfOfParams.TenantID,
 		Claims:             onBehalfOfParams.Claims,
 		ClientClaims:       onBehalfOfParams.ClientClaims,
+		ForceRefresh:       onBehalfOfParams.ForceRefresh,
 		CacheKeyComponents: onBehalfOfParams.CacheKeyComponents,
 	}
 	ar, err := b.AcquireTokenSilent(ctx, silentParameters)

@@ -185,7 +185,8 @@ type Client struct {
 }
 
 type AcquireTokenOptions struct {
-	claims string
+	claims       string
+	forceRefresh bool
 }
 
 type ClientOption func(*Client)
@@ -197,6 +198,19 @@ type AcquireTokenOption func(o *AcquireTokenOptions)
 func WithClaims(claims string) AcquireTokenOption {
 	return func(o *AcquireTokenOptions) {
 		o.claims = claims
+	}
+}
+
+// WithForceRefresh skips MSAL's access token cache lookup for an [Client.AcquireToken]
+// call when forceRefresh is true. A successful acquisition is cached normally. An
+// acquisition error is returned rather than a cached token. False preserves the
+// default cache behavior, including the cache bypass caused by [WithClaims].
+//
+// This option does not bypass caches maintained by the managed identity service
+// or other libraries, or send a force_refresh parameter to the service.
+func WithForceRefresh(forceRefresh bool) AcquireTokenOption {
+	return func(o *AcquireTokenOptions) {
+		o.forceRefresh = forceRefresh
 	}
 }
 
@@ -387,7 +401,7 @@ var now = time.Now
 // Acquires tokens from the configured managed identity on an azure resource.
 //
 // Resource: scopes application is requesting access to
-// Options: [WithClaims]
+// Options: [WithClaims], [WithForceRefresh]
 func (c Client) AcquireToken(ctx context.Context, resource string, options ...AcquireTokenOption) (AuthResult, error) {
 	resource = strings.TrimSuffix(resource, "/.default")
 	o := AcquireTokenOptions{}
@@ -396,8 +410,8 @@ func (c Client) AcquireToken(ctx context.Context, resource string, options ...Ac
 	}
 	c.authParams.Scopes = []string{resource}
 
-	// ignore cached access tokens when given claims
-	if o.claims == "" {
+	// ignore cached access tokens when given claims or when explicitly requested
+	if o.claims == "" && !o.forceRefresh {
 		stResp, err := cacheManager.Read(ctx, c.authParams)
 		if err != nil {
 			return AuthResult{}, err
