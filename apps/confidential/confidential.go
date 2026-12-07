@@ -863,19 +863,24 @@ type AcquireByCredentialOption interface {
 	acquireByCredOption()
 }
 
-// WithForceRefresh treats cached access tokens as expired for a [Client.AcquireTokenByCredential],
-// [Client.AcquireTokenSilent], or [Client.AcquireTokenOnBehalfOf] call when forceRefresh is true.
-// It does not select a grant: credential acquisition uses the client's credentials;
-// user silent acquisition requires a cached refresh token; and on-behalf-of acquisition
-// tries a cached refresh token before falling back to the supplied user assertion.
-// A successful acquisition is cached normally. An acquisition error is returned rather
-// than a cached token. False preserves the default cache behavior, including the cache
-// bypass caused by [WithClaims] on credential and on-behalf-of calls.
-// Silent acquisition continues to reject [WithClaims].
+// WithForceRefresh bypasses the cached access token, as if it had expired, for a
+// [Client.AcquireTokenByCredential], [Client.AcquireTokenSilent], or
+// [Client.AcquireTokenOnBehalfOf] call when forceRefresh is true.
 //
-// This option does not change claims or send a force_refresh parameter to the authority.
-// With a credential created by [NewCredFromTokenProvider], it invokes the provider but does not
-// bypass any cache maintained by that provider. It does not invalidate caches in other libraries.
+// This is useful when a resource provider responds with HTTP 401 to indicate that
+// authentication must happen again. Inspect the resource's WWW-Authenticate response
+// headers for a "claims" parameter. If present, pass the decoded claims challenge to
+// [WithClaims], which also bypasses the cache, to respond to that specific challenge.
+// [Client.AcquireTokenSilent] does not accept claims challenges; use another acquisition
+// method that supports [WithClaims].
+//
+// When no claims challenge is returned, use WithForceRefresh to request authentication
+// again. It can also be useful after new roles or permissions have been provisioned.
+// Do not overuse this option: frequent forced authentication requests can cause
+// Microsoft Entra ID to throttle your application.
+//
+// False preserves the default cache behavior. This option does not invalidate caches
+// maintained by custom token providers or other libraries.
 func WithForceRefresh(forceRefresh bool) interface {
 	AcquireByCredentialOption
 	AcquireSilentOption

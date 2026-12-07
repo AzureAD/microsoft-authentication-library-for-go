@@ -310,13 +310,20 @@ type AcquireSilentOption interface {
 	acquireSilentOption()
 }
 
-// WithForceRefresh treats cached access tokens as expired for a [Client.AcquireTokenSilent]
-// call when forceRefresh is true. The normal silent acquisition path then attempts
-// to redeem a cached refresh token and fails if none is available. A successful
-// acquisition is cached normally. An acquisition error is returned rather than a cached token.
-// False preserves the default cache behavior, including the cache bypass caused by [WithClaims].
+// WithForceRefresh bypasses the cached access token, as if it had expired, for a
+// [Client.AcquireTokenSilent] call when forceRefresh is true.
 //
-// This option does not change claims or send a force_refresh parameter to the authority.
+// This is useful when a resource provider responds with HTTP 401 to indicate that
+// authentication must happen again. Inspect the resource's WWW-Authenticate response
+// headers for a "claims" parameter. If present, pass the decoded claims challenge to
+// [WithClaims], which also bypasses the cache, to respond to that specific challenge.
+//
+// When no claims challenge is returned, use WithForceRefresh to request authentication
+// again. It can also be useful after new roles or permissions have been provisioned.
+// Do not overuse this option: frequent forced authentication requests can cause
+// Microsoft Entra ID to throttle your application.
+//
+// False preserves the default cache behavior.
 func WithForceRefresh(forceRefresh bool) interface {
 	AcquireSilentOption
 	options.CallOption
