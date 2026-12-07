@@ -572,13 +572,7 @@ func testAcquireTokenForceRefresh(t *testing.T, forceRefresh bool, claims string
 			wantToken, wantSource = "fresh", TokenSourceIdentityProvider
 		}
 	}
-	if fail {
-		if err == nil || result.AccessToken != "" {
-			t.Fatalf("expected refresh error without cached fallback, got %+v, error %v", result, err)
-		}
-	} else if err != nil || result.AccessToken != wantToken || result.Metadata.TokenSource != wantSource {
-		t.Fatalf("expected %q from %v, got %+v, error %v", wantToken, wantSource, result, err)
-	}
+	verifyForceRefreshResult(t, result, err, wantToken, wantSource, fail)
 	if calls != wantCalls {
 		t.Fatalf("endpoint calls = %d, want %d", calls, wantCalls)
 	}
@@ -588,6 +582,22 @@ func testAcquireTokenForceRefresh(t *testing.T, forceRefresh bool, claims string
 	}
 	if cached.AccessToken != wantToken || cached.Metadata.TokenSource != TokenSourceCache {
 		t.Fatalf("expected %q cached after acquisition, got %+v", wantToken, cached)
+	}
+}
+
+func verifyForceRefreshResult(t *testing.T, result AuthResult, err error, wantToken string, wantSource TokenSource, wantError bool) {
+	t.Helper()
+	if wantError {
+		if err == nil || result.AccessToken != "" {
+			t.Fatalf("expected acquisition error without cached fallback, got %+v, error %v", result, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.AccessToken != wantToken || result.Metadata.TokenSource != wantSource {
+		t.Fatalf("expected %q from %v, got %+v", wantToken, wantSource, result)
 	}
 }
 

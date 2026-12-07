@@ -310,8 +310,9 @@ type AcquireSilentOption interface {
 	acquireSilentOption()
 }
 
-// WithForceRefresh skips the access token cache lookup for an [Client.AcquireTokenSilent] call
-// when forceRefresh is true, and attempts to redeem the cached refresh token. A successful
+// WithForceRefresh treats cached access tokens as expired for a [Client.AcquireTokenSilent]
+// call when forceRefresh is true. The normal silent acquisition path then attempts
+// to redeem a cached refresh token and fails if none is available. A successful
 // acquisition is cached normally. An acquisition error is returned rather than a cached token.
 // False preserves the default cache behavior, including the cache bypass caused by [WithClaims].
 //

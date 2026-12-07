@@ -698,7 +698,10 @@ func WithSilentAccount(account Account) interface {
 	}
 }
 
-// AcquireTokenSilent acquires a token from either the cache or using a refresh token.
+// AcquireTokenSilent acquires a user token from either the cache or using a cached
+// refresh token. [WithSilentAccount] is required. Application tokens must be acquired
+// with [Client.AcquireTokenByCredential], which uses the client's credentials when
+// no usable access token is cached.
 //
 // Options: [WithClaims], [WithClaimsFromClient], [WithForceRefresh], [WithSilentAccount], [WithTenantID]
 func (cca Client) AcquireTokenSilent(ctx context.Context, scopes []string, opts ...AcquireSilentOption) (AuthResult, error) {
@@ -711,9 +714,8 @@ func (cca Client) AcquireTokenSilent(ctx context.Context, scopes []string, opts 
 		return AuthResult{}, errors.New("call another AcquireToken method to request a new token having these claims")
 	}
 
-	// For service principal scenarios, require WithSilentAccount for public API
 	if o.account.IsZero() {
-		return AuthResult{}, errors.New("WithSilentAccount option is required")
+		return AuthResult{}, errors.New("WithSilentAccount option is required for user tokens; use AcquireTokenByCredential to acquire or refresh application tokens")
 	}
 
 	silentParameters := base.AcquireTokenSilentParameters{
@@ -861,12 +863,15 @@ type AcquireByCredentialOption interface {
 	acquireByCredOption()
 }
 
-// WithForceRefresh skips the access token cache lookup for a [Client.AcquireTokenByCredential],
+// WithForceRefresh treats cached access tokens as expired for a [Client.AcquireTokenByCredential],
 // [Client.AcquireTokenSilent], or [Client.AcquireTokenOnBehalfOf] call when forceRefresh is true.
-// Silent acquisition attempts to redeem the cached refresh token. A successful acquisition is
-// cached normally. An acquisition error is returned rather than a cached token. False preserves
-// the default cache behavior, including the cache bypass caused by [WithClaims] on credential
-// and on-behalf-of calls. Silent acquisition continues to reject [WithClaims].
+// It does not select a grant: credential acquisition uses the client's credentials;
+// user silent acquisition requires a cached refresh token; and on-behalf-of acquisition
+// tries a cached refresh token before falling back to the supplied user assertion.
+// A successful acquisition is cached normally. An acquisition error is returned rather
+// than a cached token. False preserves the default cache behavior, including the cache
+// bypass caused by [WithClaims] on credential and on-behalf-of calls.
+// Silent acquisition continues to reject [WithClaims].
 //
 // This option does not change claims or send a force_refresh parameter to the authority.
 // With a credential created by [NewCredFromTokenProvider], it invokes the provider but does not
@@ -967,6 +972,11 @@ type AcquireOnBehalfOfOption interface {
 
 // AcquireTokenOnBehalfOf acquires a security token for an app using middle tier apps access token.
 // Refer https://docs.microsoft.com/en-us/azure/active-directory/develop/v2-oauth2-on-behalf-of-flow.
+//
+// When the cached access token is expired or bypassed with [WithForceRefresh] or
+// [WithClaims], acquisition first tries a cached refresh token. If none is available
+// or redemption fails, it exchanges userAssertion using the on-behalf-of grant.
+// This is the existing MSAL Go renewal path, not a separate long-running OBO API.
 //
 // Options: [WithClaims], [WithClaimsFromClient], [WithForceRefresh], [WithTenantID]
 func (cca Client) AcquireTokenOnBehalfOf(ctx context.Context, userAssertion string, scopes []string, opts ...AcquireOnBehalfOfOption) (AuthResult, error) {

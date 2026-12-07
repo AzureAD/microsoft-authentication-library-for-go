@@ -434,7 +434,7 @@ func (b Client) AcquireTokenSilent(ctx context.Context, silent AcquireTokenSilen
 
 	// redeem a cached refresh token, if available
 	if reflect.ValueOf(storageTokenResponse.RefreshToken).IsZero() {
-		return ar, errors.New("no token found")
+		return ar, errors.New("cannot acquire a token silently: no cached refresh token is available; use another AcquireToken method to authenticate")
 	}
 	var cc *accesstokens.Credential
 	if silent.RequestType == accesstokens.ATConfidential {
