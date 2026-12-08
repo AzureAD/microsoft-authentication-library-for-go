@@ -10,8 +10,10 @@ Confidential clients can hold configuration-time secrets.
 package confidential
 
 import (
+	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
@@ -109,22 +111,13 @@ func CertFromPEM(pemData []byte, password string) ([]*x509.Certificate, crypto.P
 				return nil, nil, fmt.Errorf("block labelled 'CERTIFICATE' could not be parsed by x509: %v", err)
 			}
 			certs = append(certs, cert)
-		case "PRIVATE KEY":
+		case "PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY":
 			if priv != nil {
 				return nil, nil, errors.New("found multiple private key blocks")
 			}
 
 			var err error
-			priv, err = x509.ParsePKCS8PrivateKey(block.Bytes)
-			if err != nil {
-				return nil, nil, fmt.Errorf("could not decode private key: %v", err)
-			}
-		case "RSA PRIVATE KEY":
-			if priv != nil {
-				return nil, nil, errors.New("found multiple private key blocks")
-			}
-			var err error
-			priv, err = x509.ParsePKCS1PrivateKey(block.Bytes)
+			priv, err = parsePEMKey(block)
 			if err != nil {
 				return nil, nil, fmt.Errorf("could not decode private key: %v", err)
 			}
@@ -141,6 +134,17 @@ func CertFromPEM(pemData []byte, password string) ([]*x509.Certificate, crypto.P
 	}
 
 	return certs, priv, nil
+}
+
+func parsePEMKey(block *pem.Block) (crypto.PrivateKey, error) {
+	switch block.Type {
+	case "RSA PRIVATE KEY":
+		return x509.ParsePKCS1PrivateKey(block.Bytes)
+	case "EC PRIVATE KEY":
+		return x509.ParseECPrivateKey(block.Bytes)
+	default:
+		return x509.ParsePKCS8PrivateKey(block.Bytes)
+	}
 }
 
 // AssertionRequestOptions has required information for client assertion claims
@@ -199,14 +203,14 @@ func NewCredFromAssertionCallback(callback func(context.Context, AssertionReques
 	return Credential{assertionCallback: callback}
 }
 
-// NewCredFromCert creates a Credential from a certificate or chain of certificates and an RSA private key
+// NewCredFromCert creates a Credential from a certificate or chain of certificates and an RSA or ECDSA private key
 // as returned by [CertFromPEM].
 // Each non-nil certificate must contain valid DER in Raw; its parsed fields are used.
 func NewCredFromCert(certs []*x509.Certificate, key crypto.PrivateKey) (Credential, error) {
 	cred := Credential{key: key}
-	k, ok := key.(*rsa.PrivateKey)
-	if !ok {
-		return cred, errors.New("key must be an RSA key")
+	public, err := certificatePublicKey(key)
+	if err != nil {
+		return cred, err
 	}
 	for i, cert := range certs {
 		if cert == nil {
@@ -217,8 +221,7 @@ func NewCredFromCert(certs []*x509.Certificate, key crypto.PrivateKey) (Credenti
 		if err != nil {
 			return Credential{}, fmt.Errorf("certificate at index %d could not be parsed by x509: %w", i, err)
 		}
-		certKey, ok := cert.PublicKey.(*rsa.PublicKey)
-		if ok && k.E == certKey.E && k.N.Cmp(certKey.N) == 0 {
+		if public.Equal(cert.PublicKey) {
 			// We know this is the signing cert because its public key matches the given private key.
 			// This cert must be first in x5c.
 			cred.cert = cert
@@ -230,7 +233,57 @@ func NewCredFromCert(certs []*x509.Certificate, key crypto.PrivateKey) (Credenti
 	if cred.cert == nil {
 		return cred, errors.New("key doesn't match any certificate")
 	}
+	if _, ok := key.(*ecdsa.PrivateKey); ok {
+		if err := validateECDSACertificate(cred.cert); err != nil {
+			return cred, err
+		}
+	}
 	return cred, nil
+}
+
+func certificatePublicKey(key crypto.PrivateKey) (interface{ Equal(crypto.PublicKey) bool }, error) {
+	switch k := key.(type) {
+	case *rsa.PrivateKey:
+		if k == nil {
+			return nil, errors.New("private key is nil")
+		}
+		return &k.PublicKey, nil
+	case *ecdsa.PrivateKey:
+		if k == nil || k.X == nil || k.Y == nil || k.D == nil || k.D.Sign() <= 0 {
+			return nil, errors.New("invalid ECDSA private key")
+		}
+		// ECDH derives the public point from the scalar on a supported NIST curve.
+		private, err := k.ECDH()
+		if err != nil {
+			return nil, fmt.Errorf("invalid ECDSA private key: %w", err)
+		}
+		public, err := k.PublicKey.ECDH()
+		if err != nil || !private.PublicKey().Equal(public) {
+			return nil, errors.New("ECDSA private key doesn't match its public key")
+		}
+		return &k.PublicKey, nil
+	default:
+		return nil, errors.New("key must be an RSA or ECDSA key")
+	}
+}
+
+// validateECDSACertificate checks the named curve in the certificate's SPKI,
+// rather than inferring an algorithm from key size or the private key.
+func validateECDSACertificate(cert *x509.Certificate) error {
+	if cert.KeyUsage&x509.KeyUsageKeyAgreement != 0 &&
+		cert.KeyUsage&(x509.KeyUsageDigitalSignature|x509.KeyUsageContentCommitment) == 0 {
+		return errors.New("EC certificate permits key agreement but not signing")
+	}
+	// Go encodes these public keys with their named curve OID. Comparing the
+	// entire SPKI also rejects explicit parameters and a different public point.
+	spki, err := x509.MarshalPKIXPublicKey(cert.PublicKey)
+	if err != nil {
+		return fmt.Errorf("invalid EC certificate public key: %w", err)
+	}
+	if !bytes.Equal(spki, cert.RawSubjectPublicKeyInfo) {
+		return errors.New("EC certificate public key doesn't match its encoding")
+	}
+	return nil
 }
 
 // TokenProviderParameters is the authentication parameters passed to token providers

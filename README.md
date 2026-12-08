@@ -16,6 +16,8 @@ Quick links:
 ## Installation
 
 ### Setting up Go
+MSAL Go requires Go 1.25 or newer.
+
 To install Go, visit [this link](https://golang.org/dl/).
 
 ### Installing MSAL Go
@@ -23,6 +25,10 @@ To install Go, visit [this link](https://golang.org/dl/).
 
 ## Usage
 Before using MSAL Go, you will need to [register your application with the Microsoft identity platform](https://docs.microsoft.com/azure/active-directory/develop/quickstart-v2-register-an-app).
+
+### Certificate credentials
+
+Use `confidential.CertFromPEM` and `confidential.NewCredFromCert` with a registered RSA certificate or a named P-256, P-384, or P-521 ECDSA certificate. EC keys may be unencrypted PKCS#8 or SEC1. The curve selects ES256, ES384, or ES512, with an unpadded base64url SHA-256 leaf thumbprint (`x5t#S256`). Use `confidential.WithX5C()` only when the identity provider requires the leaf-first certificate chain.
 
 ### Acquiring Tokens
 
