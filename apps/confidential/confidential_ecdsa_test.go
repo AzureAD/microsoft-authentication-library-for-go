@@ -4,6 +4,7 @@
 package confidential
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -338,6 +339,40 @@ func TestECDSASigningFailureBeforeTokenPost(t *testing.T) {
 	}
 }
 
+// replaceSPKI returns cert's DER with its SubjectPublicKeyInfo replaced. The signature is left stale.
+func replaceSPKI(t *testing.T, cert *x509.Certificate, spki []byte) []byte {
+	t.Helper()
+	var outer struct {
+		TBS       asn1.RawValue
+		SigAlg    asn1.RawValue
+		Signature asn1.BitString
+	}
+	if _, err := asn1.Unmarshal(cert.Raw, &outer); err != nil {
+		t.Fatal(err)
+	}
+	var fields []asn1.RawValue
+	if _, err := asn1.Unmarshal(outer.TBS.FullBytes, &fields); err != nil {
+		t.Fatal(err)
+	}
+	var tbs []byte
+	replaced := false
+	for _, f := range fields {
+		if bytes.Equal(f.FullBytes, cert.RawSubjectPublicKeyInfo) {
+			f.FullBytes, replaced = spki, true
+		}
+		tbs = append(tbs, f.FullBytes...)
+	}
+	if !replaced {
+		t.Fatal("SubjectPublicKeyInfo not found in TBSCertificate")
+	}
+	outer.TBS = asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true, Bytes: tbs}
+	der, err := asn1.Marshal(outer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return der
+}
+
 func TestECDSAInvalidEncoding(t *testing.T) {
 	key := ecTestKey(t, elliptic.P256())
 	leaf := ecTestCertificate(t, key, nil, nil, x509.KeyUsageDigitalSignature)
@@ -365,6 +400,11 @@ func TestECDSAInvalidEncoding(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if err := validateECDSACertificate(&clone); err == nil {
+			t.Errorf("validateECDSACertificate accepted invalid EC curve parameters %x", params)
+		}
+		// NewCredFromCert validates the encoded certificate, not the caller's parsed fields.
+		clone.Raw = replaceSPKI(t, leaf, clone.RawSubjectPublicKeyInfo)
 		if _, err := NewCredFromCert([]*x509.Certificate{&clone}, key); err == nil {
 			t.Errorf("accepted invalid EC curve parameters %x", params)
 		}
@@ -412,7 +452,7 @@ func TestECDSAAuthorityAndMixedRSAChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rsaCred.cert != rsaLeaf || len(rsaCred.x5c) != 2 || rsaCred.x5c[0] != base64.StdEncoding.EncodeToString(rsaLeaf.Raw) {
+	if rsaCred.cert == nil || !bytes.Equal(rsaCred.cert.Raw, rsaLeaf.Raw) || len(rsaCred.x5c) != 2 || rsaCred.x5c[0] != base64.StdEncoding.EncodeToString(rsaLeaf.Raw) {
 		t.Fatal("RSA leaf with EC issuer wasn't selected leaf-first")
 	}
 	ecLeaf := ecTestCertificate(t, ecKey, nil, nil, x509.KeyUsageDigitalSignature)

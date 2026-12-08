@@ -241,18 +241,24 @@ func NewCredFromAssertionCallback(callback func(context.Context, AssertionReques
 }
 
 // NewCredFromCert creates a Credential from a certificate or chain and its RSA,
-// ECDSA or ML-DSA private key. ML-DSA requires Go 1.27+ and accepts a crypto.Signer
-// whose Public method returns the corresponding native ML-DSA public key.
+// ECDSA or ML-DSA private key, as returned by [CertFromPEM]. ML-DSA requires Go 1.27+
+// and accepts a crypto.Signer whose Public method returns the corresponding native
+// ML-DSA public key. Each non-nil certificate must contain valid DER in Raw; its parsed
+// fields are used.
 func NewCredFromCert(certs []*x509.Certificate, key crypto.PrivateKey) (Credential, error) {
 	cred := Credential{key: key}
 	public, err := certificatePublicKey(key)
 	if err != nil {
 		return cred, err
 	}
-	for _, cert := range certs {
+	for i, cert := range certs {
 		if cert == nil {
 			// not returning an error here because certs may still contain a sufficient cert/key pair
 			continue
+		}
+		cert, err := x509.ParseCertificate(append([]byte(nil), cert.Raw...))
+		if err != nil {
+			return Credential{}, fmt.Errorf("certificate at index %d could not be parsed by x509: %w", i, err)
 		}
 		if public.Equal(cert.PublicKey) {
 			// We know this is the signing cert because its public key matches the given private key.
