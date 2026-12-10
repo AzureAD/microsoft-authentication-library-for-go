@@ -28,6 +28,7 @@ import (
 	"github.com/AzureAD/microsoft-authentication-library-for-go/apps/cache"
 	"github.com/AzureAD/microsoft-authentication-library-for-go/apps/errors"
 	"github.com/AzureAD/microsoft-authentication-library-for-go/apps/internal/base"
+	"github.com/AzureAD/microsoft-authentication-library-for-go/apps/internal/base/storage"
 	"github.com/AzureAD/microsoft-authentication-library-for-go/apps/internal/exported"
 	internalTime "github.com/AzureAD/microsoft-authentication-library-for-go/apps/internal/json/types/time"
 	"github.com/AzureAD/microsoft-authentication-library-for-go/apps/internal/mock"
@@ -211,11 +212,205 @@ func TestAcquireTokenByCredentialWithCache(t *testing.T) {
 	if token.Metadata.TokenSource != TokenSourceCache {
 		t.Fatalf("expected token source to be cache, got %d", token.Metadata.TokenSource)
 	}
-	// calling silent should still be error
-	if _, err = client.AcquireTokenSilent(ctx, tokenScope, WithTenantID(tenant)); err == nil {
-		t.Fatal("silent auth should fail because it is a service principal call")
+	for _, forceRefresh := range []bool{false, true} {
+		_, err = client.AcquireTokenSilent(ctx, tokenScope, WithTenantID(tenant), WithForceRefresh(forceRefresh))
+		if err == nil || !strings.Contains(err.Error(), "AcquireTokenByCredential") {
+			t.Fatalf("silent app acquisition must explain how to acquire an app token, got %v", err)
+		}
 	}
 
+}
+
+func TestAcquireTokenByCredentialForceRefresh(t *testing.T) {
+	secret, err := NewCredFromSecret(fakeSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pem, err := os.ReadFile(filepath.Join("..", "testdata", "test-cert.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	certs, key, err := CertFromPEM(pem, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, err := NewCredFromCert(certs, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, cred := range map[string]Credential{"secret": secret, "certificate": certificate} {
+		t.Run(name, func(t *testing.T) {
+			for _, tt := range []struct {
+				name         string
+				forceRefresh bool
+				claims       string
+			}{
+				{name: "false uses cache"},
+				{name: "true bypasses cache", forceRefresh: true},
+				{name: "true preserves claims", forceRefresh: true, claims: `{"access_token":{"auth_time":{"essential":true}}}`},
+				{name: "false preserves claims bypass", claims: `{"access_token":{"auth_time":{"essential":true}}}`},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					testAcquireTokenByCredentialForceRefresh(t, cred, tt.forceRefresh, tt.claims)
+				})
+			}
+		})
+	}
+}
+
+func testAcquireTokenByCredentialForceRefresh(t *testing.T, cred Credential, forceRefresh bool, claims string) {
+	t.Helper()
+	const host, tenant = "login.microsoftonline.com", "other-tenant"
+	mockClient := mock.NewClient()
+	mockClient.AppendResponse(mock.WithBody(mock.GetTenantDiscoveryBody(host, tenant)))
+	mockClient.AppendResponse(mock.WithBody(mock.GetAccessTokenBody("cached", "", "", "", 3600, 0)))
+	client, err := New(fmt.Sprintf(authorityFmt, host, "home-tenant"), fakeClientID, cred,
+		WithHTTPClient(mockClient), WithInstanceDiscovery(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := client.AcquireTokenByCredential(ctx, tokenScope, WithTenantID(tenant)); err != nil {
+		t.Fatal(err)
+	}
+	cached, err := client.AcquireTokenByCredential(ctx, tokenScope, WithTenantID(tenant))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached.AccessToken != "cached" || cached.Metadata.TokenSource != TokenSourceCache {
+		t.Fatalf("expected cached token, got %+v", cached)
+	}
+
+	mockClient.AppendResponse(mock.WithBody(mock.GetAccessTokenBody("fresh", "", "", "", 3600, 0)),
+		mock.WithCallback(func(req *http.Request) {
+			verifyCredentialRefreshRequest(t, req, tenant, claims)
+		}))
+	result, err := client.AcquireTokenByCredential(ctx, tokenScope,
+		WithTenantID(tenant), WithForceRefresh(forceRefresh), WithClaims(claims))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantToken, wantSource := "cached", TokenSourceCache
+	if forceRefresh || claims != "" {
+		wantToken, wantSource = "fresh", TokenSourceIdentityProvider
+	}
+	if result.AccessToken != wantToken || result.Metadata.TokenSource != wantSource {
+		t.Fatalf("got token %q source %v, want %q source %v",
+			result.AccessToken, result.Metadata.TokenSource, wantToken, wantSource)
+	}
+	result, err = client.AcquireTokenByCredential(ctx, tokenScope, WithTenantID(tenant))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.AccessToken != wantToken || result.Metadata.TokenSource != TokenSourceCache {
+		t.Fatalf("expected %q from cache after acquisition, got %+v", wantToken, result)
+	}
+}
+
+func verifyCredentialRefreshRequest(t *testing.T, req *http.Request, tenant, claims string) {
+	t.Helper()
+	verifyForceRefreshRequest(t, req, tenant, map[string]string{
+		"grant_type": "client_credentials", "claims": claims, "refresh_token": "",
+	})
+	if req.PostForm.Get("client_secret") == "" && req.PostForm.Get("client_assertion") == "" {
+		t.Fatal("client-credentials acquisition must authenticate with the client's credentials")
+	}
+}
+
+func verifyForceRefreshRequest(t *testing.T, req *http.Request, tenant string, want map[string]string) {
+	t.Helper()
+	if err := req.ParseForm(); err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range want {
+		if got := req.PostForm.Get(key); got != value {
+			t.Fatalf("%s = %q, want %q", key, got, value)
+		}
+	}
+	if _, ok := req.PostForm["force_refresh"]; ok {
+		t.Fatal("force_refresh must not be sent to the authority")
+	}
+	if req.URL.Path != "/"+tenant+"/oauth2/v2.0/token" {
+		t.Fatalf("unexpected token endpoint %s", req.URL)
+	}
+}
+
+func verifyForceRefreshResult(t *testing.T, result AuthResult, err error, wantToken string, wantSource TokenSource, wantError bool) {
+	t.Helper()
+	if wantError {
+		if err == nil || result.AccessToken != "" {
+			t.Fatalf("expected acquisition error without cached fallback, got %+v, error %v", result, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.AccessToken != wantToken || result.Metadata.TokenSource != wantSource {
+		t.Fatalf("expected %q from %v, got %+v", wantToken, wantSource, result)
+	}
+}
+
+func TestAcquireTokenByCredentialForceRefreshFailure(t *testing.T) {
+	cred, err := NewCredFromSecret(fakeSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const host, tenant = "login.microsoftonline.com", "tenant"
+	mockClient := mock.NewClient()
+	mockClient.AppendResponse(mock.WithBody(mock.GetTenantDiscoveryBody(host, tenant)))
+	mockClient.AppendResponse(mock.WithBody(mock.GetAccessTokenBody("cached", "", "", "", 3600, 0)))
+	client, err := New(fmt.Sprintf(authorityFmt, host, tenant), fakeClientID, cred,
+		WithHTTPClient(mockClient), WithInstanceDiscovery(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := client.AcquireTokenByCredential(ctx, tokenScope); err != nil {
+		t.Fatal(err)
+	}
+	mockClient.AppendResponse(mock.WithHTTPStatusCode(http.StatusBadRequest),
+		mock.WithBody([]byte(`{"error":"invalid_client","error_description":"refresh failed"}`)))
+	result, err := client.AcquireTokenByCredential(ctx, tokenScope, WithForceRefresh(true))
+	if err == nil || result.AccessToken != "" {
+		t.Fatalf("expected refresh error without cached fallback, got token %q, error %v", result.AccessToken, err)
+	}
+	result, err = client.AcquireTokenByCredential(ctx, tokenScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.AccessToken != "cached" || result.Metadata.TokenSource != TokenSourceCache {
+		t.Fatalf("failed refresh must leave the existing cache entry intact, got %+v", result)
+	}
+}
+
+func TestAcquireTokenByCredentialForceRefreshTokenProvider(t *testing.T) {
+	calls := 0
+	cred := NewCredFromTokenProvider(func(ctx context.Context, params TokenProviderParameters) (TokenProviderResult, error) {
+		if params.Claims != "" {
+			t.Fatalf("unexpected claims %q", params.Claims)
+		}
+		calls++
+		return TokenProviderResult{AccessToken: fmt.Sprintf("token-%d", calls), ExpiresInSeconds: 3600}, nil
+	})
+	client, err := New("https://login.microsoftonline.com/tenant", fakeClientID, cred, WithHTTPClient(&errorClient{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, force := range []bool{false, false, true, false} {
+		result, err := client.AcquireTokenByCredential(context.Background(), tokenScope, WithForceRefresh(force))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantCalls := 1
+		if i >= 2 {
+			wantCalls = 2
+		}
+		if calls != wantCalls || result.AccessToken != fmt.Sprintf("token-%d", wantCalls) {
+			t.Fatalf("step %d: provider calls = %d, token = %q", i, calls, result.AccessToken)
+		}
+	}
 }
 
 func TestInvalidMSALForceRegionIsRejectedBeforeHTTP(t *testing.T) {
@@ -376,6 +571,178 @@ func TestAcquireTokenOnBehalfOf(t *testing.T) {
 	if tk.AccessToken != token2 {
 		t.Fatal("expected a new token")
 	}
+}
+
+func TestAcquireTokenOnBehalfOfForceRefresh(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		forceRefresh bool
+		claims       string
+		fail         bool
+	}{
+		{name: "false uses cache"},
+		{name: "true bypasses cache", forceRefresh: true},
+		{name: "true preserves claims", forceRefresh: true, claims: `{"access_token":{"auth_time":{"essential":true}}}`},
+		{name: "false preserves claims bypass", claims: `{"access_token":{"auth_time":{"essential":true}}}`},
+		{name: "failure preserves cache", forceRefresh: true, fail: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testAcquireTokenOnBehalfOfForceRefresh(t, tt.forceRefresh, tt.claims, tt.fail)
+		})
+	}
+}
+
+func testAcquireTokenOnBehalfOfForceRefresh(t *testing.T, forceRefresh bool, claims string, fail bool) {
+	t.Helper()
+	cred, err := NewCredFromSecret(fakeSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const host, tenant, assertion = "login.microsoftonline.com", "other-tenant", "user-assertion"
+	mockClient := mock.NewClient()
+	mockClient.AppendResponse(mock.WithBody(mock.GetTenantDiscoveryBody(host, tenant)))
+	mockClient.AppendResponse(mock.WithBody(mock.GetAccessTokenBody("cached", "", "", "", 3600, 0)))
+	client, err := New(fmt.Sprintf(authorityFmt, host, "home-tenant"), fakeClientID, cred,
+		WithHTTPClient(mockClient), WithInstanceDiscovery(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := client.AcquireTokenOnBehalfOf(ctx, assertion, tokenScope, WithTenantID(tenant)); err != nil {
+		t.Fatal(err)
+	}
+	status, body := http.StatusOK, mock.GetAccessTokenBody("fresh", "", "", "", 3600, 0)
+	if fail {
+		status, body = http.StatusBadRequest, []byte(`{"error":"invalid_grant","error_description":"refresh failed"}`)
+	}
+	mockClient.AppendResponse(mock.WithHTTPStatusCode(status), mock.WithBody(body),
+		mock.WithCallback(func(req *http.Request) {
+			verifyForceRefreshRequest(t, req, tenant, map[string]string{
+				"grant_type":          "urn:ietf:params:oauth:grant-type:jwt-bearer",
+				"requested_token_use": "on_behalf_of",
+				"assertion":           assertion,
+				"client_secret":       fakeSecret,
+				"claims":              claims,
+			})
+		}))
+	result, err := client.AcquireTokenOnBehalfOf(ctx, assertion, tokenScope,
+		WithTenantID(tenant), WithForceRefresh(forceRefresh), WithClaims(claims))
+	wantToken, wantSource := "cached", TokenSourceCache
+	if !fail && (forceRefresh || claims != "") {
+		wantToken, wantSource = "fresh", TokenSourceIdentityProvider
+	}
+	verifyForceRefreshResult(t, result, err, wantToken, wantSource, fail)
+	cached, err := client.AcquireTokenOnBehalfOf(ctx, assertion, tokenScope, WithTenantID(tenant))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached.AccessToken != wantToken || cached.Metadata.TokenSource != TokenSourceCache {
+		t.Fatalf("expected %q cached after acquisition, got %+v", wantToken, cached)
+	}
+}
+
+func TestAcquireTokenOnBehalfOfCachedRefreshToken(t *testing.T) {
+	for _, trigger := range []struct {
+		name      string
+		options   []AcquireOnBehalfOfOption
+		claims    string
+		expiresIn int
+	}{
+		{name: "force refresh", options: []AcquireOnBehalfOfOption{WithForceRefresh(true)}, expiresIn: 3600},
+		{name: "claims", claims: `{"access_token":{"auth_time":{"essential":true}}}`, expiresIn: 3600},
+		{name: "expired access token", expiresIn: -3600},
+	} {
+		t.Run(trigger.name, func(t *testing.T) {
+			for _, outcome := range []struct {
+				name        string
+				refreshFail bool
+				oboFail     bool
+			}{
+				{name: "redeem cached refresh token"},
+				{name: "fall back to assertion", refreshFail: true},
+				{name: "both grants fail", refreshFail: true, oboFail: true},
+			} {
+				t.Run(outcome.name, func(t *testing.T) {
+					opts := append([]AcquireOnBehalfOfOption{WithClaims(trigger.claims)}, trigger.options...)
+					testAcquireTokenOnBehalfOfCachedRefreshToken(t, opts, trigger.claims, trigger.expiresIn, outcome.refreshFail, outcome.oboFail)
+				})
+			}
+		})
+	}
+}
+
+func testAcquireTokenOnBehalfOfCachedRefreshToken(t *testing.T, opts []AcquireOnBehalfOfOption, claims string, expiresIn int, refreshFail, oboFail bool) {
+	t.Helper()
+	const host, tenant, assertion = "login.microsoftonline.com", "other-tenant", "user-assertion"
+	cred, err := NewCredFromSecret(fakeSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mockClient := mock.NewClient()
+	mockClient.AppendResponse(mock.WithBody(mock.GetTenantDiscoveryBody(host, tenant)))
+	mockClient.AppendResponse(mock.WithBody(mock.GetAccessTokenBody("cached", "", "cached-refresh-token", "", expiresIn, 0)))
+	client, err := New(fmt.Sprintf(authorityFmt, host, tenant), fakeClientID, cred,
+		WithHTTPClient(mockClient), WithInstanceDiscovery(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	cacheOBORefreshTestToken(t, client, assertion)
+	status, body := http.StatusOK, mock.GetAccessTokenBody("fresh", "", "updated-refresh-token", "", 3600, 0)
+	if refreshFail {
+		status, body = http.StatusBadRequest, []byte(`{"error":"invalid_grant","error_description":"refresh token rejected"}`)
+	}
+	mockClient.AppendResponse(mock.WithHTTPStatusCode(status), mock.WithBody(body),
+		mock.WithCallback(func(req *http.Request) {
+			verifyForceRefreshRequest(t, req, tenant, map[string]string{
+				"grant_type": "refresh_token", "refresh_token": "cached-refresh-token",
+				"client_secret": fakeSecret, "claims": claims, "assertion": "", "requested_token_use": "",
+			})
+		}))
+	if refreshFail {
+		appendOBORefreshFallback(t, mockClient, tenant, assertion, claims, oboFail)
+	}
+	result, err := client.AcquireTokenOnBehalfOf(ctx, assertion, tokenScope, opts...)
+	verifyForceRefreshResult(t, result, err, "fresh", TokenSourceIdentityProvider, oboFail)
+	if oboFail {
+		if !strings.Contains(err.Error(), "assertion rejected") {
+			t.Fatalf("expected the OBO exchange error, got %v", err)
+		}
+		return
+	}
+	cached, err := client.AcquireTokenOnBehalfOf(ctx, assertion, tokenScope)
+	verifyForceRefreshResult(t, cached, err, "fresh", TokenSourceCache, false)
+}
+
+func cacheOBORefreshTestToken(t *testing.T, client Client, assertion string) {
+	t.Helper()
+	// Allow the expired-token scenario to seed the cache, then restore real validation.
+	original := storage.FakeValidate
+	storage.FakeValidate = func(token storage.AccessToken) error {
+		if token.Secret == "" {
+			return errors.New("no cached access token")
+		}
+		return nil
+	}
+	defer func() { storage.FakeValidate = original }()
+	if _, err := client.AcquireTokenOnBehalfOf(context.Background(), assertion, tokenScope); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func appendOBORefreshFallback(t *testing.T, mockClient *mock.Client, tenant, assertion, claims string, fail bool) {
+	t.Helper()
+	status, body := http.StatusOK, mock.GetAccessTokenBody("fresh", "", "updated-refresh-token", "", 3600, 0)
+	if fail {
+		status, body = http.StatusBadRequest, []byte(`{"error":"invalid_grant","error_description":"assertion rejected"}`)
+	}
+	mockClient.AppendResponse(mock.WithHTTPStatusCode(status), mock.WithBody(body),
+		mock.WithCallback(func(req *http.Request) {
+			verifyForceRefreshRequest(t, req, tenant, map[string]string{
+				"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "requested_token_use": "on_behalf_of",
+				"assertion": assertion, "client_secret": fakeSecret, "claims": claims, "refresh_token": "",
+			})
+		}))
 }
 
 func TestAcquireTokenOnBehalfOfProactiveRefreshUsesDelegatedGrant(t *testing.T) {
@@ -569,6 +936,87 @@ func TestAcquireTokenByAuthCode(t *testing.T) {
 				t.Fatalf("unexpected access token %s", tk.AccessToken)
 			}
 		})
+	}
+}
+
+func TestAcquireTokenSilentForceRefresh(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		forceRefresh bool
+		fail         bool
+		noRefresh    bool
+	}{
+		{name: "false uses cache"},
+		{name: "true bypasses cache", forceRefresh: true},
+		{name: "failure preserves cache", forceRefresh: true, fail: true},
+		{name: "no refresh token", forceRefresh: true, noRefresh: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testAcquireTokenSilentForceRefresh(t, tt.forceRefresh, tt.fail, tt.noRefresh)
+		})
+	}
+}
+
+func testAcquireTokenSilentForceRefresh(t *testing.T, forceRefresh, fail, noRefresh bool) {
+	t.Helper()
+	const host, tenant = "login.microsoftonline.com", "other-tenant"
+	clientInfo := base64.RawStdEncoding.EncodeToString([]byte(`{"uid":"uid","utid":"other-tenant"}`))
+	idToken := mock.GetIDToken(tenant, fmt.Sprintf(authorityFmt, host, tenant))
+	refreshToken := "refresh-token"
+	if noRefresh {
+		refreshToken = ""
+	}
+	cred, err := NewCredFromSecret(fakeSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mockClient := mock.NewClient()
+	mockClient.AppendResponse(mock.WithBody(mock.GetTenantDiscoveryBody(host, tenant)))
+	mockClient.AppendResponse(mock.WithBody(mock.GetAccessTokenBody("cached", idToken, refreshToken, clientInfo, 3600, 0)))
+	client, err := New(fmt.Sprintf(authorityFmt, host, "home-tenant"), fakeClientID, cred,
+		WithHTTPClient(mockClient), WithInstanceDiscovery(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	initial, err := client.AcquireTokenByAuthCode(ctx, "code", "https://localhost", tokenScope, WithTenantID(tenant))
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, body := http.StatusOK, mock.GetAccessTokenBody("fresh", idToken, "updated-refresh-token", clientInfo, 3600, 0)
+	if fail {
+		status, body = http.StatusBadRequest, []byte(`{"error":"invalid_grant","error_description":"refresh failed"}`)
+	}
+	calls := 0
+	mockClient.AppendResponse(mock.WithHTTPStatusCode(status), mock.WithBody(body),
+		mock.WithCallback(func(req *http.Request) {
+			calls++
+			verifyForceRefreshRequest(t, req, tenant, map[string]string{
+				"grant_type": "refresh_token", "refresh_token": refreshToken, "client_secret": fakeSecret,
+			})
+		}))
+	result, err := client.AcquireTokenSilent(ctx, tokenScope,
+		WithSilentAccount(initial.Account), WithTenantID(tenant), WithForceRefresh(forceRefresh))
+	wantToken, wantSource, wantCalls := "cached", TokenSourceCache, 0
+	if forceRefresh && !noRefresh {
+		wantCalls = 1
+		if !fail {
+			wantToken, wantSource = "fresh", TokenSourceIdentityProvider
+		}
+	}
+	verifyForceRefreshResult(t, result, err, wantToken, wantSource, fail || noRefresh)
+	if noRefresh && (!strings.Contains(err.Error(), "no cached refresh token") || !strings.Contains(err.Error(), "authenticate")) {
+		t.Fatalf("missing refresh token must explain how to recover, got %v", err)
+	}
+	if calls != wantCalls {
+		t.Fatalf("endpoint calls = %d, want %d", calls, wantCalls)
+	}
+	cached, err := client.AcquireTokenSilent(ctx, tokenScope, WithSilentAccount(initial.Account), WithTenantID(tenant))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached.AccessToken != wantToken || cached.Metadata.TokenSource != TokenSourceCache {
+		t.Fatalf("expected %q cached after acquisition, got %+v", wantToken, cached)
 	}
 }
 
