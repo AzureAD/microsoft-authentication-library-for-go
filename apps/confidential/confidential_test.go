@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto"
 	"crypto/rsa"
+	"crypto/sha1" // #nosec G505 -- the legacy RSA x5t header identifies the certificate by SHA-1.
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -799,20 +801,24 @@ func TestAcquireTokenOnBehalfOfProactiveRefreshUsesDelegatedGrant(t *testing.T) 
 	}
 }
 
+func checkAssertionRequest(t *testing.T, ctx context.Context, opts AssertionRequestOptions) {
+	t.Helper()
+	if ctx.Value(contextKey{}) != true {
+		t.Fatal("callback received unexpected context")
+	}
+	if opts.ClientID != fakeClientID {
+		t.Fatalf("unexpected client ID %q", opts.ClientID)
+	}
+	if opts.TokenEndpoint != fakeTokenEndpoint {
+		t.Fatalf("unexpected token endpoint %q", opts.TokenEndpoint)
+	}
+}
+
 func TestAcquireTokenByAssertionCallback(t *testing.T) {
 	calls := 0
-	key := contextKey{}
-	ctx := context.WithValue(context.Background(), key, true)
+	ctx := context.WithValue(context.Background(), contextKey{}, true)
 	getAssertion := func(c context.Context, o AssertionRequestOptions) (string, error) {
-		if v := c.Value(key); v == nil || !v.(bool) {
-			t.Fatal("callback received unexpected context")
-		}
-		if o.ClientID != fakeClientID {
-			t.Fatalf(`unexpected client ID "%s"`, o.ClientID)
-		}
-		if o.TokenEndpoint != fakeTokenEndpoint {
-			t.Fatalf(`unexpected token endpoint "%s"`, o.TokenEndpoint)
-		}
+		checkAssertionRequest(t, c, o)
 		calls++
 		if calls < 4 {
 			return "assertion", nil
@@ -823,6 +829,13 @@ func TestAcquireTokenByAssertionCallback(t *testing.T) {
 	client, err := fakeClient(accesstokens.TokenResponse{}, cred, fakeAuthority)
 	if err != nil {
 		t.Fatal(err)
+	}
+	sent := 0
+	client.base.Token.AccessTokens.(*fake.AccessTokens).ValidateAssertion = func(s string) {
+		if s != "assertion" {
+			t.Fatal("callback assertion was changed")
+		}
+		sent++
 	}
 	for i := 0; i < 3; i++ {
 		if calls != i {
@@ -836,6 +849,9 @@ func TestAcquireTokenByAssertionCallback(t *testing.T) {
 	_, err = client.AcquireTokenByCredential(ctx, tokenScope)
 	if err == nil || err.Error() != "expected error" {
 		t.Fatalf("expected an error from the callback, got %v", err)
+	}
+	if sent != 3 {
+		t.Fatalf("expected three unchanged assertions and no send after failure, got %d", sent)
 	}
 }
 
@@ -1326,6 +1342,17 @@ func TestNewCredFromCert(t *testing.T) {
 					if !tk.Valid {
 						t.Fatal("token not valid")
 					}
+					thumbKey := "x5t#S256"
+					digest := sha256.Sum256(cred.cert.Raw)
+					expectedThumb := base64.StdEncoding.EncodeToString(digest[:])
+					if file.testAuthority != fakeAuthority {
+						thumbKey = "x5t"
+						legacyDigest := sha1.Sum(cred.cert.Raw) // #nosec G401 -- assert the legacy x5t identifier, not the signature hash.
+						expectedThumb = base64.StdEncoding.EncodeToString(legacyDigest[:])
+					}
+					if got := tk.Header[thumbKey]; got != expectedThumb {
+						t.Fatalf("%s = %v; want %s", thumbKey, got, expectedThumb)
+					}
 					// x5c header should be set iff the sendX5c is true
 					if x5c, ok := tk.Header["x5c"]; ok != sendX5c {
 						t.Fatal("x5c should be set only when application passed WithX5C option")
@@ -1413,6 +1440,89 @@ func TestNewCredFromCertError(t *testing.T) {
 	}
 	if _, err = NewCredFromCert(certs, key); err == nil {
 		t.Fatal("expected an error because key doesn't match certs")
+	}
+}
+
+func TestNewCredFromCertInvalidDER(t *testing.T) {
+	data, err := os.ReadFile("../testdata/test-cert.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	certs, key, err := CertFromPEM(data, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"empty", nil},
+		{"invalid", []byte("not a certificate")},
+		{"trailing data", append(append([]byte(nil), certs[0].Raw...), 0)},
+	} {
+		for _, additional := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/additional=%v", test.name, additional), func(t *testing.T) {
+				cert := *certs[0]
+				cert.Raw = test.raw
+				input := []*x509.Certificate{&cert}
+				if additional {
+					input = append([]*x509.Certificate{certs[0]}, input...)
+				}
+				if _, err := NewCredFromCert(input, key); err == nil {
+					t.Fatal("expected an error for invalid certificate DER")
+				}
+			})
+		}
+	}
+}
+
+func TestNewCredFromCertUsesEncodedPublicKey(t *testing.T) {
+	data, err := os.ReadFile("../testdata/test-cert.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	certs, key, err := CertFromPEM(data, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherData, err := os.ReadFile("../testdata/test-cert-chain.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCerts, _, err := CertFromPEM(otherData, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := *certs[0]
+	cert.Raw = otherCerts[0].Raw
+	if _, err := NewCredFromCert([]*x509.Certificate{&cert}, key); err == nil {
+		t.Fatal("expected an error because the encoded certificate doesn't match the key")
+	}
+}
+
+func TestNewCredFromCertCopiesCertificate(t *testing.T) {
+	data, err := os.ReadFile("../testdata/test-cert.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	certs, key, err := CertFromPEM(data, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred, err := NewCredFromCert(certs, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certs[0].Raw[0] ^= 0xff
+	certs[0].PublicKey = nil
+	if _, err := x509.ParseCertificate(cred.cert.Raw); err != nil {
+		t.Fatalf("caller mutation changed the credential certificate: %v", err)
+	}
+	if !key.(*rsa.PrivateKey).PublicKey.Equal(cred.cert.PublicKey) {
+		t.Fatal("caller mutation changed the credential public key")
+	}
+	if base64.StdEncoding.EncodeToString(cred.cert.Raw) != cred.x5c[0] {
+		t.Fatal("credential certificate differs from x5c")
 	}
 }
 
