@@ -14,13 +14,17 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/rsa"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 
 	"github.com/AzureAD/microsoft-authentication-library-for-go/apps/cache"
@@ -92,8 +96,7 @@ const (
 //
 // The password parameter is retained for backward compatibility and is ignored.
 func CertFromPEM(pemData []byte, password string) ([]*x509.Certificate, crypto.PrivateKey, error) {
-	var certs []*x509.Certificate
-	var priv crypto.PrivateKey
+	var bundle pemBundle
 	for {
 		block, rest := pem.Decode(pemData)
 		if block == nil {
@@ -104,36 +107,51 @@ func CertFromPEM(pemData []byte, password string) ([]*x509.Certificate, crypto.P
 			return nil, nil, fmt.Errorf("legacy RFC 1423 encrypted PEM blocks are not supported because they use a weak key derivation function (single MD5 iteration) and obsolete DES/3DES ciphers; provide the private key unencrypted (e.g. `openssl pkcs8 -topk8 -nocrypt -in legacy.key -out key.pem`) and protect it with filesystem permissions")
 		}
 
-		switch block.Type {
-		case "CERTIFICATE":
-			cert, err := x509.ParseCertificate(block.Bytes)
-			if err != nil {
-				return nil, nil, fmt.Errorf("block labelled 'CERTIFICATE' could not be parsed by x509: %v", err)
-			}
-			certs = append(certs, cert)
-		case "PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY":
-			if priv != nil {
-				return nil, nil, errors.New("found multiple private key blocks")
-			}
-
-			var err error
-			priv, err = parsePEMKey(block)
-			if err != nil {
-				return nil, nil, fmt.Errorf("could not decode private key: %v", err)
-			}
+		if err := bundle.add(block); err != nil {
+			return nil, nil, err
 		}
 		pemData = rest
 	}
-
-	if len(certs) == 0 {
-		return nil, nil, fmt.Errorf("no certificates found")
+	if len(bundle.certs) == 0 {
+		return nil, nil, errors.New("no certificates found")
 	}
-
-	if priv == nil {
-		return nil, nil, fmt.Errorf("no private key found")
+	if bundle.key == nil {
+		if bundle.encrypted {
+			return nil, nil, errors.New("encrypted PKCS#8 private keys are not supported")
+		}
+		return nil, nil, errors.New("no private key found")
 	}
+	return bundle.certs, bundle.key, nil
+}
 
-	return certs, priv, nil
+type pemBundle struct {
+	certs     []*x509.Certificate
+	key       crypto.PrivateKey
+	encrypted bool
+}
+
+func (b *pemBundle) add(block *pem.Block) error {
+	switch block.Type {
+	case "CERTIFICATE":
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return fmt.Errorf("block labelled 'CERTIFICATE' could not be parsed by x509: %w", err)
+		}
+		b.certs = append(b.certs, cert)
+	case "ENCRYPTED PRIVATE KEY":
+		b.encrypted = true
+	case "PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY":
+		if b.key != nil {
+			return errors.New("found multiple private key blocks")
+		}
+
+		var err error
+		b.key, err = parsePEMKey(block)
+		if err != nil {
+			return fmt.Errorf("could not decode private key: %w", err)
+		}
+	}
+	return nil
 }
 
 func parsePEMKey(block *pem.Block) (crypto.PrivateKey, error) {
@@ -143,8 +161,27 @@ func parsePEMKey(block *pem.Block) (crypto.PrivateKey, error) {
 	case "EC PRIVATE KEY":
 		return x509.ParseECPrivateKey(block.Bytes)
 	default:
-		return x509.ParsePKCS8PrivateKey(block.Bytes)
+		key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil && isMLDSAPKCS8(block.Bytes) {
+			return nil, fmt.Errorf("ML-DSA requires a capable Go 1.27+ runtime and seed-only PKCS#8: %w", err)
+		}
+		return key, err
 	}
+}
+
+func isMLDSAPKCS8(der []byte) bool {
+	var info struct {
+		Version   int
+		Algorithm pkix.AlgorithmIdentifier
+	}
+	if _, err := asn1.Unmarshal(der, &info); err != nil {
+		return false
+	}
+	switch info.Algorithm.Algorithm.String() {
+	case "2.16.840.1.101.3.4.3.17", "2.16.840.1.101.3.4.3.18", "2.16.840.1.101.3.4.3.19":
+		return true
+	}
+	return false
 }
 
 // AssertionRequestOptions has required information for client assertion claims
@@ -203,9 +240,11 @@ func NewCredFromAssertionCallback(callback func(context.Context, AssertionReques
 	return Credential{assertionCallback: callback}
 }
 
-// NewCredFromCert creates a Credential from a certificate or chain of certificates and an RSA or ECDSA private key
-// as returned by [CertFromPEM].
-// Each non-nil certificate must contain valid DER in Raw; its parsed fields are used.
+// NewCredFromCert creates a Credential from a certificate or chain and its RSA,
+// ECDSA or ML-DSA private key, as returned by [CertFromPEM]. ML-DSA requires Go 1.27+
+// and accepts a crypto.Signer whose Public method returns the corresponding native
+// ML-DSA public key. Each non-nil certificate must contain valid DER in Raw; its parsed
+// fields are used.
 func NewCredFromCert(certs []*x509.Certificate, key crypto.PrivateKey) (Credential, error) {
 	cred := Credential{key: key}
 	public, err := certificatePublicKey(key)
@@ -233,10 +272,13 @@ func NewCredFromCert(certs []*x509.Certificate, key crypto.PrivateKey) (Credenti
 	if cred.cert == nil {
 		return cred, errors.New("key doesn't match any certificate")
 	}
-	if _, ok := key.(*ecdsa.PrivateKey); ok {
-		if err := validateECDSACertificate(cred.cert); err != nil {
-			return cred, err
-		}
+	switch k := key.(type) {
+	case *ecdsa.PrivateKey:
+		return cred, validateECDSACertificate(cred.cert)
+	case *rsa.PrivateKey:
+	case crypto.Signer:
+		_, err := accesstokens.MLDSAMethod(cred.cert, k)
+		return cred, err
 	}
 	return cred, nil
 }
@@ -263,8 +305,26 @@ func certificatePublicKey(key crypto.PrivateKey) (interface{ Equal(crypto.Public
 		}
 		return &k.PublicKey, nil
 	default:
-		return nil, errors.New("key must be an RSA or ECDSA key")
+		return mldsaPublicKey(key)
 	}
+}
+
+func mldsaPublicKey(key crypto.PrivateKey) (interface{ Equal(crypto.PublicKey) bool }, error) {
+	switch k := key.(type) {
+	case nil:
+		return nil, errors.New("missing private key")
+	case ed25519.PrivateKey:
+		return nil, errors.New("Ed25519 certificate assertions are not supported")
+	case crypto.Signer:
+		if v := reflect.ValueOf(k); v.Kind() == reflect.Pointer && v.IsNil() {
+			return nil, errors.New("private key is nil")
+		}
+		public := k.Public()
+		if accesstokens.IsMLDSAPublicKey(public) {
+			return public.(interface{ Equal(crypto.PublicKey) bool }), nil
+		}
+	}
+	return nil, errors.New("key must be an RSA, ECDSA or ML-DSA signing key")
 }
 
 // validateECDSACertificate checks the named curve in the certificate's SPKI,
