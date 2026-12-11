@@ -48,6 +48,7 @@ const (
 
 type fixture struct {
 	key        *mldsa.PrivateKey
+	provider   crypto.Signer
 	leaf, root *x509.Certificate
 	params     mldsa.Parameters
 }
@@ -83,11 +84,11 @@ func TestMLDSACertificateAssertion(t *testing.T) {
 		t.Run(params.String(), func(t *testing.T) {
 			key, err := mldsa.GenerateKey(params)
 			check(t, err)
-			f := fixture{key, certificate(t, key, issuer, root, x509.KeyUsageDigitalSignature, nil), root, params}
-			t.Run("seed_client_credentials", f.app)
+			f := fixture{key: key, leaf: certificate(t, key, issuer, root, x509.KeyUsageDigitalSignature, nil), root: root, params: params}
+			t.Run("seed_client_credentials", func(t *testing.T) { f.app(t, false) })
 			t.Run("expired_access_token", f.expiry)
-			t.Run("opaque_authorization_code_refresh", f.delegated)
-			t.Run("opaque_on_behalf_of", f.obo)
+			t.Run("opaque_authorization_code_refresh", func(t *testing.T) { f.delegated(t, true) })
+			t.Run("opaque_on_behalf_of", func(t *testing.T) { f.obo(t, true) })
 			t.Run("invalid_credentials", f.negative)
 			t.Run("pem", f.pemErrors)
 			t.Run("key_usage", func(t *testing.T) { f.keyUsage(t, issuer) })
@@ -254,13 +255,17 @@ func (w *witness) verify(input, sig []byte) {
 
 func (f fixture) client(t *testing.T, chain bool) (confidential.Client, *witness) {
 	t.Helper()
-	der, err := x509.MarshalPKCS8PrivateKey(f.key)
-	check(t, err)
-	bundle := append(f.bundle(), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})...)
-	certs, key, err := confidential.CertFromPEM(bundle, "")
-	check(t, err)
-	if chain {
-		key = opaqueSigner{Signer: key.(crypto.Signer)}
+	certs := []*x509.Certificate{f.root, f.leaf}
+	var key crypto.PrivateKey = f.provider
+	if f.provider == nil {
+		der, err := x509.MarshalPKCS8PrivateKey(f.key)
+		check(t, err)
+		bundle := append(f.bundle(), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})...)
+		certs, key, err = confidential.CertFromPEM(bundle, "")
+		check(t, err)
+		if chain {
+			key = opaqueSigner{Signer: key.(crypto.Signer)}
+		}
 	}
 	cred, err := confidential.NewCredFromCert(certs, key)
 	check(t, err)
@@ -288,8 +293,8 @@ func (w *witness) result(post int, cached bool) func(confidential.AuthResult, er
 	}
 }
 
-func (f fixture) app(t *testing.T) {
-	c, w := f.client(t, false)
+func (f fixture) app(t *testing.T, chain bool) {
+	c, w := f.client(t, chain)
 	s := []string{"scope"}
 	w.grant = appGrant
 	w.result(1, false)(c.AcquireTokenByCredential(t.Context(), s))
@@ -297,8 +302,8 @@ func (f fixture) app(t *testing.T) {
 	w.result(2, false)(c.AcquireTokenByCredential(t.Context(), s, confidential.WithClaims(`{"access_token":{}}`)))
 }
 
-func (f fixture) delegated(t *testing.T) {
-	c, w := f.client(t, true)
+func (f fixture) delegated(t *testing.T, chain bool) {
+	c, w := f.client(t, chain)
 	s := []string{"scope"}
 	w.grant = codeGrant
 	ar := w.result(1, false)(c.AcquireTokenByAuthCode(t.Context(), "code", redirect, s))
@@ -319,8 +324,8 @@ func (f fixture) expiry(t *testing.T) {
 	w.result(2, true)(c.AcquireTokenByCredential(t.Context(), s))
 }
 
-func (f fixture) obo(t *testing.T) {
-	c, w := f.client(t, true)
+func (f fixture) obo(t *testing.T, chain bool) {
+	c, w := f.client(t, chain)
 	s := []string{"scope"}
 	w.grant = oboGrant
 	w.result(1, false)(c.AcquireTokenOnBehalfOf(t.Context(), "user-assertion", s))

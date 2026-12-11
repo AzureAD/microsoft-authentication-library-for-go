@@ -145,6 +145,10 @@ algorithm from the matched leaf's public key and signs the assertion with pure
 ML-DSA (empty context). The `x5t#S256` header is the unpadded base64url SHA-256
 digest of the leaf DER. `WithX5C()` still opts in to sending the chain.
 
+For explicitly selected Windows or Ubuntu x64 SymCrypt signing, see the separate
+[experimental cgo signer module](symcrypt/README.md). The default SDK does
+not import it or require a native library.
+
 For ML-DSA PEM, Go's `crypto/x509` requires an **unencrypted seed-only RFC 9881
 PKCS#8** `PRIVATE KEY` block. Expanded-only and seed-plus-expanded encodings
 aren't supported; neither encrypted PKCS#8 nor PFX is a `CertFromPEM` input.
