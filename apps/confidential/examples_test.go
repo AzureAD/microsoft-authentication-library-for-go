@@ -12,6 +12,52 @@ import (
 	"github.com/AzureAD/microsoft-authentication-library-for-go/apps/confidential"
 )
 
+// This example demonstrates the authorization code flow with PKCE and a custom state in a web application.
+func ExampleClient_AuthCodeURL_pkce() {
+	cred, err := confidential.NewCredFromSecret("client_secret")
+	if err != nil {
+		// TODO: handle error
+	}
+	client, err := confidential.New("https://login.microsoftonline.com/your_tenant", "client_id", cred)
+	if err != nil {
+		// TODO: handle error
+	}
+	redirectURI := "https://localhost/redirect"
+	scopes := []string{"scope"}
+
+	// Before redirecting the user to sign in, create a code verifier and a random, unguessable state.
+	// Store both where the redirect handler can find them, such as in the user's session.
+	verifier, challenge, err := confidential.NewCodeVerifier()
+	if err != nil {
+		// TODO: handle error
+	}
+	state := "random_state"
+	authURL, err := client.AuthCodeURL(
+		context.TODO(),
+		"client_id",
+		redirectURI,
+		scopes,
+		confidential.WithCodeChallenge(challenge),
+		confidential.WithState(state),
+	)
+	if err != nil {
+		// TODO: handle error
+	}
+	// TODO: redirect the user to authURL
+	_ = authURL
+
+	// After the user signs in, the authority redirects to redirectURI with "code" and "state" query
+	// parameters. Verify the state matches the one sent above, then redeem the code with the verifier.
+	code := "code_from_redirect"
+	result, err := client.AcquireTokenByAuthCode(context.TODO(), code, redirectURI, scopes, confidential.WithChallenge(verifier))
+	if err != nil {
+		// TODO: handle error
+	}
+
+	// TODO: use access token
+	_ = result.AccessToken
+}
+
 // This example demonstrates the general pattern for authenticating with MSAL Go:
 //   - create a client (only necessary at application start--it's best to reuse client instances)
 //   - call AcquireTokenSilent() to search for a cached access token

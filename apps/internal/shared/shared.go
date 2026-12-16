@@ -4,6 +4,9 @@
 package shared
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"net/http"
 	"reflect"
 	"strings"
@@ -95,4 +98,18 @@ func (p Prompt) String() string {
 		return "create"
 	}
 	return ""
+}
+
+// CodeVerifier creates a PKCE (RFC 7636) code verifier along with its challenge, the unpadded
+// base64url encoding of the verifier's SHA-256 hash i.e., the "S256" transformation. The challenge
+// is sent when requesting an authorization code and the verifier when redeeming that code.
+func CodeVerifier() (verifier string, challenge string, err error) {
+	cvBytes := make([]byte, 32)
+	if _, err = rand.Read(cvBytes); err != nil {
+		return "", "", err
+	}
+	verifier = base64.RawURLEncoding.EncodeToString(cvBytes)
+	cvh := sha256.Sum256([]byte(verifier))
+	challenge = base64.RawURLEncoding.EncodeToString(cvh[:])
+	return verifier, challenge, nil
 }
