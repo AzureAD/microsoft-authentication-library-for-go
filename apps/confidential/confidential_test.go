@@ -3909,3 +3909,88 @@ func TestWithClaimsFromClientByUsernamePassword(t *testing.T) {
 		t.Fatalf("expected access token %q, got %q", accessToken, ar.AccessToken)
 	}
 }
+
+func TestAuthCodeURLWithStateAndCodeChallenge(t *testing.T) {
+	state := "abc-123-state"
+	challenge := "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+	cred, err := NewCredFromSecret(fakeSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(fakeAuthority, fakeClientID, cred, WithHTTPClient(&errorClient{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.base.Token.Resolver = &fake.ResolveEndpoints{}
+	for _, test := range []struct {
+		desc string
+		opts []AuthCodeURLOption
+		want map[string]string
+	}{
+		{desc: "no options"},
+		{
+			desc: "state",
+			opts: []AuthCodeURLOption{WithState(state)},
+			want: map[string]string{"state": state},
+		},
+		{
+			desc: "code challenge",
+			opts: []AuthCodeURLOption{WithCodeChallenge(challenge)},
+			want: map[string]string{"code_challenge": challenge, "code_challenge_method": "S256"},
+		},
+		{
+			desc: "state and code challenge",
+			opts: []AuthCodeURLOption{WithCodeChallenge(challenge), WithState(state)},
+			want: map[string]string{"code_challenge": challenge, "code_challenge_method": "S256", "state": state},
+		},
+	} {
+		t.Run(test.desc, func(t *testing.T) {
+			u, err := client.AuthCodeURL(context.Background(), "id", localhost, tokenScope, test.opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parsed, err := url.Parse(u)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := parsed.Query()
+			for _, p := range []string{"code_challenge", "code_challenge_method", "state"} {
+				want, expected := test.want[p]
+				if !expected {
+					if q.Has(p) {
+						t.Errorf("unexpected %s %q", p, q[p])
+					}
+					continue
+				}
+				if actual := q[p]; len(actual) != 1 || actual[0] != want {
+					t.Errorf("expected %s %q, got %q", p, want, actual)
+				}
+			}
+		})
+	}
+}
+
+func TestNewCodeVerifier(t *testing.T) {
+	seen := map[string]struct{}{}
+	for i := 0; i < 10; i++ {
+		verifier, challenge, err := NewCodeVerifier()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// RFC 7636 requires a verifier of 43-128 unreserved characters
+		if l := len(verifier); l < 43 || l > 128 {
+			t.Fatalf("verifier length %d is outside the range RFC 7636 allows", l)
+		}
+		if strings.Trim(verifier, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~") != "" {
+			t.Fatalf("verifier %q contains characters RFC 7636 doesn't allow", verifier)
+		}
+		hash := sha256.Sum256([]byte(verifier))
+		if expected := base64.RawURLEncoding.EncodeToString(hash[:]); challenge != expected {
+			t.Fatalf("expected challenge %q, got %q", expected, challenge)
+		}
+		if _, ok := seen[verifier]; ok {
+			t.Fatalf("verifier %q isn't unique", verifier)
+		}
+		seen[verifier] = struct{}{}
+	}
+}
