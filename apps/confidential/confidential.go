@@ -423,6 +423,7 @@ func New(authority, clientID string, cred Credential, options ...Option) (Client
 // authCodeURLOptions contains options for AuthCodeURL
 type authCodeURLOptions struct {
 	claims, loginHint, tenantID, domainHint, prompt string
+	state, codeChallenge                            string
 }
 
 // AuthCodeURLOption is implemented by options for AuthCodeURL
@@ -432,7 +433,7 @@ type AuthCodeURLOption interface {
 
 // AuthCodeURL creates a URL used to acquire an authorization code. Users need to call CreateAuthorizationCodeURLParameters and pass it in.
 //
-// Options: [WithClaims], [WithDomainHint], [WithLoginHint], [WithTenantID], [WithPrompt]
+// Options: [WithClaims], [WithCodeChallenge], [WithDomainHint], [WithLoginHint], [WithPrompt], [WithState], [WithTenantID]
 func (cca Client) AuthCodeURL(ctx context.Context, clientID, redirectURI string, scopes []string, opts ...AuthCodeURLOption) (string, error) {
 	o := authCodeURLOptions{}
 	if err := options.ApplyOptions(&o, opts); err != nil {
@@ -446,7 +447,71 @@ func (cca Client) AuthCodeURL(ctx context.Context, clientID, redirectURI string,
 	ap.LoginHint = o.loginHint
 	ap.DomainHint = o.domainHint
 	ap.Prompt = o.prompt
+	ap.State = o.state
+	if o.codeChallenge != "" {
+		ap.CodeChallenge = o.codeChallenge
+		ap.CodeChallengeMethod = "S256"
+	}
 	return cca.base.AuthCodeURL(ctx, clientID, redirectURI, scopes, ap)
+}
+
+// WithState sets the state query parameter of the authorization request. The authority returns the
+// value unchanged in its redirect to the application, which should verify it matches the value it
+// sent before redeeming the authorization code. This protects against cross-site request forgery.
+func WithState(state string) interface {
+	AuthCodeURLOption
+	options.CallOption
+} {
+	return struct {
+		AuthCodeURLOption
+		options.CallOption
+	}{
+		CallOption: options.NewCallOption(
+			func(a any) error {
+				switch t := a.(type) {
+				case *authCodeURLOptions:
+					t.state = state
+				default:
+					return fmt.Errorf("unexpected options type %T", a)
+				}
+				return nil
+			},
+		),
+	}
+}
+
+// WithCodeChallenge enables PKCE (RFC 7636) by adding a code challenge to the authorization request.
+// The challenge must be the unpadded base64url encoding of the SHA-256 hash of a code verifier i.e.,
+// the "S256" transformation. Pass the code verifier to AcquireTokenByAuthCode via [WithChallenge]
+// when redeeming the authorization code. [NewCodeVerifier] creates a verifier and its challenge.
+func WithCodeChallenge(challenge string) interface {
+	AuthCodeURLOption
+	options.CallOption
+} {
+	return struct {
+		AuthCodeURLOption
+		options.CallOption
+	}{
+		CallOption: options.NewCallOption(
+			func(a any) error {
+				switch t := a.(type) {
+				case *authCodeURLOptions:
+					t.codeChallenge = challenge
+				default:
+					return fmt.Errorf("unexpected options type %T", a)
+				}
+				return nil
+			},
+		),
+	}
+}
+
+// NewCodeVerifier creates a random PKCE (RFC 7636) code verifier and its "S256" code challenge.
+// Pass the challenge to AuthCodeURL via [WithCodeChallenge] and keep the verifier, for example in the
+// user's session, to pass to AcquireTokenByAuthCode via [WithChallenge] when redeeming the
+// authorization code. Create a new verifier for each authorization request.
+func NewCodeVerifier() (verifier string, challenge string, err error) {
+	return shared.CodeVerifier()
 }
 
 // WithLoginHint pre-populates the login prompt with a username.
@@ -857,7 +922,8 @@ type AcquireByAuthCodeOption interface {
 	acquireByAuthCodeOption()
 }
 
-// WithChallenge allows you to provide a challenge for the .AcquireTokenByAuthCode() call.
+// WithChallenge provides the PKCE code verifier for the .AcquireTokenByAuthCode() call. Use it when the
+// authorization code was requested with a code challenge. See [WithCodeChallenge].
 func WithChallenge(challenge string) interface {
 	AcquireByAuthCodeOption
 	options.CallOption
