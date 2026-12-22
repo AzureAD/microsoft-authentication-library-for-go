@@ -296,10 +296,10 @@ func TestSAMLTokenInfo(t *testing.T) {
 		},
 		{
 			desc:              "Success: SAMLV2 assertion with AuthorizationTypeUsernamePassword",
-			endpoint:          defs.Endpoint{Version: defs.Trust13, URL: "upEndpoint"},
+			endpoint:          defs.Endpoint{Version: defs.Trust13, URL: "https://sts.example.com/usernamemixed"},
 			action:            SoapActionDefault,
 			authorizationType: authority.ATUsernamePassword,
-			body:              "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:wsa=\"http://www.w3.org/2005/08/addressing\" xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\"><s:Header><wsa:Action s:mustUnderstand=\"1\">http://docs.oasis-open.org/ws-sx/ws-trust/200512/RST/Issue</wsa:Action><wsa:messageID>urn:uuid:fb8ec65b-f117-468f-b4e8-50c5e802affe</wsa:messageID><wsa:ReplyTo><wsa:Address>http://www.w3.org/2005/08/addressing/anonymous</wsa:Address></wsa:ReplyTo><wsa:To s:mustUnderstand=\"1\">upEndpoint</wsa:To><wsse:Security s:mustUnderstand=\"\" xmlns:wsse=\"\"><wsu:Timestamp wsu:Id=\"\"><wsu:Created></wsu:Created><wsu:Expires></wsu:Expires></wsu:Timestamp><wsse:UsernameToken wsu:Id=\"\"><wsse:Username></wsse:Username><wsse:Password></wsse:Password></wsse:UsernameToken></wsse:Security></s:Header><s:Body><wst:RequestSecurityToken xmlns:wst=\"http://docs.oasis-open.org/ws-sx/ws-trust/200512\"><wsp:AppliesTo xmlns:wsp=\"http://schemas.xmlsoap.org/ws/2004/09/policy\"><wsa:EndpointReference><wsa:Address>urn</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wst:KeyType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Bearer</wst:KeyType><wst:RequestType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Issue</wst:RequestType></wst:RequestSecurityToken></s:Body></s:Envelope>",
+			body:              "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:wsa=\"http://www.w3.org/2005/08/addressing\" xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\"><s:Header><wsa:Action s:mustUnderstand=\"1\">http://docs.oasis-open.org/ws-sx/ws-trust/200512/RST/Issue</wsa:Action><wsa:messageID>urn:uuid:fb8ec65b-f117-468f-b4e8-50c5e802affe</wsa:messageID><wsa:ReplyTo><wsa:Address>http://www.w3.org/2005/08/addressing/anonymous</wsa:Address></wsa:ReplyTo><wsa:To s:mustUnderstand=\"1\">https://sts.example.com/usernamemixed</wsa:To><wsse:Security s:mustUnderstand=\"\" xmlns:wsse=\"\"><wsu:Timestamp wsu:Id=\"\"><wsu:Created></wsu:Created><wsu:Expires></wsu:Expires></wsu:Timestamp><wsse:UsernameToken wsu:Id=\"\"><wsse:Username></wsse:Username><wsse:Password></wsse:Password></wsse:UsernameToken></wsse:Security></s:Header><s:Body><wst:RequestSecurityToken xmlns:wst=\"http://docs.oasis-open.org/ws-sx/ws-trust/200512\"><wsp:AppliesTo xmlns:wsp=\"http://schemas.xmlsoap.org/ws/2004/09/policy\"><wsa:EndpointReference><wsa:Address>urn</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wst:KeyType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Bearer</wst:KeyType><wst:RequestType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Issue</wst:RequestType></wst:RequestSecurityToken></s:Body></s:Envelope>",
 			giveResp: defs.SAMLDefinitions{
 				Body: defs.Body{
 					RequestSecurityTokenResponseCollection: defs.RequestSecurityTokenResponseCollection{
@@ -346,5 +346,34 @@ func TestSAMLTokenInfo(t *testing.T) {
 		if err := fake.compareSOAP(test.action, test.endpoint.URL, test.body, &defs.SAMLDefinitions{}); err != nil {
 			t.Errorf("TestSAMLTokenInfo(%s): %s", test.desc, err)
 		}
+	}
+}
+
+func TestSAMLTokenInfoRequiresHTTPSForUsernamePassword(t *testing.T) {
+	authParams := authority.AuthParams{
+		AuthorizationType: authority.ATUsernamePassword,
+		Username:          "username",
+		Password:          "canary-password",
+	}
+	for _, endpointURL := range []string{
+		"http://127.0.0.1:9/internal-canary",
+		"http://sts.example.com/usernamemixed",
+		"https:missing-host",
+		"not-a-url",
+	} {
+		t.Run(endpointURL, func(t *testing.T) {
+			fake := &fakeXMLCaller{}
+			client := Client{Comm: fake}
+			_, err := client.SAMLTokenInfo(context.Background(), authParams, "urn", defs.Endpoint{Version: defs.Trust13, URL: endpointURL})
+			if err == nil {
+				t.Fatal("expected an error for a non-HTTPS endpoint")
+			}
+			if !strings.Contains(err.Error(), "HTTPS") {
+				t.Errorf("expected HTTPS validation error, got %v", err)
+			}
+			if fake.gotEndpoint != "" {
+				t.Errorf("SOAP request sent to %q despite invalid endpoint", fake.gotEndpoint)
+			}
+		})
 	}
 }
