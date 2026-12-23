@@ -87,7 +87,7 @@ type Server struct {
 }
 
 // New creates a local HTTP server and starts it.
-func New(reqState string, port int, successPage []byte, errorPage []byte) (*Server, error) {
+func New(reqState string, port int, successPage, errorPage []byte) (*Server, error) {
 	var l net.Listener
 	var err error
 	var portStr string
