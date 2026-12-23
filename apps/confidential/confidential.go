@@ -10,8 +10,10 @@ Confidential clients can hold configuration-time secrets.
 package confidential
 
 import (
+	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
@@ -57,6 +59,10 @@ As such I've put a PEM decoder into here.
 // TODO(msal): This should have example code for each method on client using Go's example doc framework.
 // base usage details should be include in the package documentation.
 
+// clientClaimsCacheKey is the CacheKeyComponents key used to partition the token cache by
+// client-originated claims (see WithClaimsFromClient). The component value is the raw claims string.
+const clientClaimsCacheKey = "client_claims"
+
 // AuthResult contains the results of one token acquisition operation.
 // For details see https://aka.ms/msal-net-authenticationresult
 type AuthResult = base.AuthResult
@@ -73,9 +79,18 @@ const (
 )
 
 // CertFromPEM converts a PEM file (.pem or .key) for use with [NewCredFromCert]. The file
-// must contain the public certificate and the private key. If a PEM block is encrypted and
-// password is not an empty string, it attempts to decrypt the PEM blocks using the password.
+// must contain the public certificate and the unencrypted private key.
 // Multiple certs are due to certificate chaining for use cases like TLS that sign from root to leaf.
+//
+// Encrypted PEM private keys are not supported. Legacy RFC 1423 encrypted PEM blocks (identified
+// by a DEK-Info header, e.g. "DEK-Info: DES-EDE3-CBC,...") rely on a weak key derivation function
+// (a single MD5 iteration) and obsolete DES/3DES ciphers, so CertFromPEM rejects them with an
+// error instead of decrypting them. Provide the private key unencrypted and protect it with
+// filesystem permissions; you can remove legacy encryption with, for example:
+//
+//	openssl pkcs8 -topk8 -nocrypt -in legacy.key -out key.pem
+//
+// The password parameter is retained for backward compatibility and is ignored.
 func CertFromPEM(pemData []byte, password string) ([]*x509.Certificate, crypto.PrivateKey, error) {
 	var certs []*x509.Certificate
 	var priv crypto.PrivateKey
@@ -85,16 +100,8 @@ func CertFromPEM(pemData []byte, password string) ([]*x509.Certificate, crypto.P
 			break
 		}
 
-		//nolint:staticcheck // x509.IsEncryptedPEMBlock and x509.DecryptPEMBlock are deprecated. They are used here only to support a usecase.
-		if x509.IsEncryptedPEMBlock(block) {
-			b, err := x509.DecryptPEMBlock(block, []byte(password))
-			if err != nil {
-				return nil, nil, fmt.Errorf("could not decrypt encrypted PEM block: %v", err)
-			}
-			block, _ = pem.Decode(b)
-			if block == nil {
-				return nil, nil, fmt.Errorf("encounter encrypted PEM block that did not decode")
-			}
+		if _, encrypted := block.Headers["DEK-Info"]; encrypted {
+			return nil, nil, fmt.Errorf("legacy RFC 1423 encrypted PEM blocks are not supported because they use a weak key derivation function (single MD5 iteration) and obsolete DES/3DES ciphers; provide the private key unencrypted (e.g. `openssl pkcs8 -topk8 -nocrypt -in legacy.key -out key.pem`) and protect it with filesystem permissions")
 		}
 
 		switch block.Type {
@@ -104,22 +111,13 @@ func CertFromPEM(pemData []byte, password string) ([]*x509.Certificate, crypto.P
 				return nil, nil, fmt.Errorf("block labelled 'CERTIFICATE' could not be parsed by x509: %v", err)
 			}
 			certs = append(certs, cert)
-		case "PRIVATE KEY":
+		case "PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY":
 			if priv != nil {
 				return nil, nil, errors.New("found multiple private key blocks")
 			}
 
 			var err error
-			priv, err = x509.ParsePKCS8PrivateKey(block.Bytes)
-			if err != nil {
-				return nil, nil, fmt.Errorf("could not decode private key: %v", err)
-			}
-		case "RSA PRIVATE KEY":
-			if priv != nil {
-				return nil, nil, errors.New("found multiple private key blocks")
-			}
-			var err error
-			priv, err = x509.ParsePKCS1PrivateKey(block.Bytes)
+			priv, err = parsePEMKey(block)
 			if err != nil {
 				return nil, nil, fmt.Errorf("could not decode private key: %v", err)
 			}
@@ -136,6 +134,17 @@ func CertFromPEM(pemData []byte, password string) ([]*x509.Certificate, crypto.P
 	}
 
 	return certs, priv, nil
+}
+
+func parsePEMKey(block *pem.Block) (crypto.PrivateKey, error) {
+	switch block.Type {
+	case "RSA PRIVATE KEY":
+		return x509.ParsePKCS1PrivateKey(block.Bytes)
+	case "EC PRIVATE KEY":
+		return x509.ParseECPrivateKey(block.Bytes)
+	default:
+		return x509.ParsePKCS8PrivateKey(block.Bytes)
+	}
 }
 
 // AssertionRequestOptions has required information for client assertion claims
@@ -194,21 +203,25 @@ func NewCredFromAssertionCallback(callback func(context.Context, AssertionReques
 	return Credential{assertionCallback: callback}
 }
 
-// NewCredFromCert creates a Credential from a certificate or chain of certificates and an RSA private key
+// NewCredFromCert creates a Credential from a certificate or chain of certificates and an RSA or ECDSA private key
 // as returned by [CertFromPEM].
+// Each non-nil certificate must contain valid DER in Raw; its parsed fields are used.
 func NewCredFromCert(certs []*x509.Certificate, key crypto.PrivateKey) (Credential, error) {
 	cred := Credential{key: key}
-	k, ok := key.(*rsa.PrivateKey)
-	if !ok {
-		return cred, errors.New("key must be an RSA key")
+	public, err := certificatePublicKey(key)
+	if err != nil {
+		return cred, err
 	}
-	for _, cert := range certs {
+	for i, cert := range certs {
 		if cert == nil {
 			// not returning an error here because certs may still contain a sufficient cert/key pair
 			continue
 		}
-		certKey, ok := cert.PublicKey.(*rsa.PublicKey)
-		if ok && k.E == certKey.E && k.N.Cmp(certKey.N) == 0 {
+		cert, err := x509.ParseCertificate(append([]byte(nil), cert.Raw...))
+		if err != nil {
+			return Credential{}, fmt.Errorf("certificate at index %d could not be parsed by x509: %w", i, err)
+		}
+		if public.Equal(cert.PublicKey) {
 			// We know this is the signing cert because its public key matches the given private key.
 			// This cert must be first in x5c.
 			cred.cert = cert
@@ -220,7 +233,57 @@ func NewCredFromCert(certs []*x509.Certificate, key crypto.PrivateKey) (Credenti
 	if cred.cert == nil {
 		return cred, errors.New("key doesn't match any certificate")
 	}
+	if _, ok := key.(*ecdsa.PrivateKey); ok {
+		if err := validateECDSACertificate(cred.cert); err != nil {
+			return cred, err
+		}
+	}
 	return cred, nil
+}
+
+func certificatePublicKey(key crypto.PrivateKey) (interface{ Equal(crypto.PublicKey) bool }, error) {
+	switch k := key.(type) {
+	case *rsa.PrivateKey:
+		if k == nil {
+			return nil, errors.New("private key is nil")
+		}
+		return &k.PublicKey, nil
+	case *ecdsa.PrivateKey:
+		if k == nil || k.X == nil || k.Y == nil || k.D == nil || k.D.Sign() <= 0 {
+			return nil, errors.New("invalid ECDSA private key")
+		}
+		// ECDH derives the public point from the scalar on a supported NIST curve.
+		private, err := k.ECDH()
+		if err != nil {
+			return nil, fmt.Errorf("invalid ECDSA private key: %w", err)
+		}
+		public, err := k.PublicKey.ECDH()
+		if err != nil || !private.PublicKey().Equal(public) {
+			return nil, errors.New("ECDSA private key doesn't match its public key")
+		}
+		return &k.PublicKey, nil
+	default:
+		return nil, errors.New("key must be an RSA or ECDSA key")
+	}
+}
+
+// validateECDSACertificate checks the named curve in the certificate's SPKI,
+// rather than inferring an algorithm from key size or the private key.
+func validateECDSACertificate(cert *x509.Certificate) error {
+	if cert.KeyUsage&x509.KeyUsageKeyAgreement != 0 &&
+		cert.KeyUsage&(x509.KeyUsageDigitalSignature|x509.KeyUsageContentCommitment) == 0 {
+		return errors.New("EC certificate permits key agreement but not signing")
+	}
+	// Go encodes these public keys with their named curve OID. Comparing the
+	// entire SPKI also rejects explicit parameters and a different public point.
+	spki, err := x509.MarshalPKIXPublicKey(cert.PublicKey)
+	if err != nil {
+		return fmt.Errorf("invalid EC certificate public key: %w", err)
+	}
+	if !bytes.Equal(spki, cert.RawSubjectPublicKeyInfo) {
+		return errors.New("EC certificate public key doesn't match its encoding")
+	}
+	return nil
 }
 
 // TokenProviderParameters is the authentication parameters passed to token providers
@@ -465,6 +528,7 @@ func WithClaims(claims string) interface {
 	AcquireByUsernamePasswordOption
 	AcquireSilentOption
 	AuthCodeURLOption
+	AcquireByUserFICOption
 	options.CallOption
 } {
 	return struct {
@@ -474,6 +538,7 @@ func WithClaims(claims string) interface {
 		AcquireByUsernamePasswordOption
 		AcquireSilentOption
 		AuthCodeURLOption
+		AcquireByUserFICOption
 		options.CallOption
 	}{
 		CallOption: options.NewCallOption(
@@ -491,6 +556,8 @@ func WithClaims(claims string) interface {
 					t.claims = claims
 				case *authCodeURLOptions:
 					t.claims = claims
+				case *acquireTokenByUserFICOptions:
+					t.claims = claims
 				default:
 					return fmt.Errorf("unexpected options type %T", a)
 				}
@@ -500,7 +567,82 @@ func WithClaims(claims string) interface {
 	}
 }
 
-// WithAuthenticationScheme is an extensibility mechanism designed to be used only by Azure Arc for proof of possession access tokens.
+// WithClaimsFromClient specifies client-originated claims (a JSON object) to include in the token
+// request.
+//
+// Unlike [WithClaims] (for server-issued claims challenges, which bypass the token cache), tokens
+// acquired with client claims ARE cached and the cache entry is keyed on the claims value. Different
+// claims values produce separate cache entries, so callers should pass stable, non-dynamic values to
+// avoid unbounded cache growth. The exact same string MUST be included on every request: the raw
+// string is used verbatim as part of the cache key (MSAL does not normalize it), so omitting it or
+// changing it on a later call silently moves to a different cache partition.
+//
+// The claims are sent to the authority as the standard OAuth "claims" body parameter (merged with any
+// server-issued claims and client capabilities); they are not embedded in the client assertion JWT.
+//
+// The argument must be a JSON object, but the confidential client does not enforce this locally in all
+// cases: the value is forwarded to the authority verbatim and is validated locally only when it is
+// merged with server-issued claims or client capabilities. Otherwise a malformed or non-object value
+// is not rejected locally and instead surfaces as a server-side error. An empty or whitespace-only
+// value is ignored.
+func WithClaimsFromClient(claims string) interface {
+	AcquireByAuthCodeOption
+	AcquireByCredentialOption
+	AcquireOnBehalfOfOption
+	AcquireByUsernamePasswordOption
+	AcquireSilentOption
+	AcquireByUserFICOption
+	options.CallOption
+} {
+	return struct {
+		AcquireByAuthCodeOption
+		AcquireByCredentialOption
+		AcquireOnBehalfOfOption
+		AcquireByUsernamePasswordOption
+		AcquireSilentOption
+		AcquireByUserFICOption
+		options.CallOption
+	}{
+		CallOption: options.NewCallOption(
+			func(a any) error {
+				if strings.TrimSpace(claims) == "" {
+					// Ignore empty/whitespace claims so callers can pass a value unconditionally.
+					return nil
+				}
+				addCacheKey := func(m *map[string]string) {
+					if *m == nil {
+						*m = make(map[string]string)
+					}
+					(*m)[clientClaimsCacheKey] = claims
+				}
+				switch t := a.(type) {
+				case *acquireTokenByAuthCodeOptions:
+					t.clientClaims = claims
+					addCacheKey(&t.cacheKeyComponents)
+				case *acquireTokenByCredentialOptions:
+					t.clientClaims = claims
+					addCacheKey(&t.cacheKeyComponents)
+				case *acquireTokenOnBehalfOfOptions:
+					t.clientClaims = claims
+					addCacheKey(&t.cacheKeyComponents)
+				case *acquireTokenByUsernamePasswordOptions:
+					t.clientClaims = claims
+					addCacheKey(&t.cacheKeyComponents)
+				case *acquireTokenSilentOptions:
+					t.clientClaims = claims
+					addCacheKey(&t.cacheKeyComponents)
+				case *acquireTokenByUserFICOptions:
+					t.clientClaims = claims
+					addCacheKey(&t.cacheKeyComponents)
+				default:
+					return fmt.Errorf("unexpected options type %T", a)
+				}
+				return nil
+			},
+		),
+	}
+}
+
 func WithAuthenticationScheme(authnScheme AuthenticationScheme) interface {
 	AcquireSilentOption
 	AcquireByCredentialOption
@@ -536,6 +678,7 @@ func WithTenantID(tenantID string) interface {
 	AcquireByUsernamePasswordOption
 	AcquireSilentOption
 	AuthCodeURLOption
+	AcquireByUserFICOption
 	options.CallOption
 } {
 	return struct {
@@ -545,6 +688,7 @@ func WithTenantID(tenantID string) interface {
 		AcquireByUsernamePasswordOption
 		AcquireSilentOption
 		AuthCodeURLOption
+		AcquireByUserFICOption
 		options.CallOption
 	}{
 		CallOption: options.NewCallOption(
@@ -562,6 +706,8 @@ func WithTenantID(tenantID string) interface {
 					t.tenantID = tenantID
 				case *authCodeURLOptions:
 					t.tenantID = tenantID
+				case *acquireTokenByUserFICOptions:
+					t.tenantID = tenantID
 				default:
 					return fmt.Errorf("unexpected options type %T", a)
 				}
@@ -574,9 +720,12 @@ func WithTenantID(tenantID string) interface {
 // acquireTokenSilentOptions are all the optional settings to an AcquireTokenSilent() call.
 // These are set by using various AcquireTokenSilentOption functions.
 type acquireTokenSilentOptions struct {
-	account          Account
-	claims, tenantID string
-	authnScheme      AuthenticationScheme
+	account            Account
+	claims, tenantID   string
+	clientClaims       string
+	forceRefresh       bool
+	authnScheme        AuthenticationScheme
+	cacheKeyComponents map[string]string
 }
 
 // AcquireSilentOption is implemented by options for AcquireTokenSilent
@@ -607,9 +756,12 @@ func WithSilentAccount(account Account) interface {
 	}
 }
 
-// AcquireTokenSilent acquires a token from either the cache or using a refresh token.
+// AcquireTokenSilent acquires a user token from either the cache or using a cached
+// refresh token. [WithSilentAccount] is required. Application tokens must be acquired
+// with [Client.AcquireTokenByCredential], which uses the client's credentials when
+// no usable access token is cached.
 //
-// Options: [WithClaims], [WithSilentAccount], [WithTenantID]
+// Options: [WithClaims], [WithClaimsFromClient], [WithForceRefresh], [WithSilentAccount], [WithTenantID]
 func (cca Client) AcquireTokenSilent(ctx context.Context, scopes []string, opts ...AcquireSilentOption) (AuthResult, error) {
 	o := acquireTokenSilentOptions{}
 	if err := options.ApplyOptions(&o, opts); err != nil {
@@ -620,20 +772,22 @@ func (cca Client) AcquireTokenSilent(ctx context.Context, scopes []string, opts 
 		return AuthResult{}, errors.New("call another AcquireToken method to request a new token having these claims")
 	}
 
-	// For service principal scenarios, require WithSilentAccount for public API
 	if o.account.IsZero() {
-		return AuthResult{}, errors.New("WithSilentAccount option is required")
+		return AuthResult{}, errors.New("WithSilentAccount option is required for user tokens; use AcquireTokenByCredential to acquire or refresh application tokens")
 	}
 
 	silentParameters := base.AcquireTokenSilentParameters{
-		Scopes:      scopes,
-		Account:     o.account,
-		RequestType: accesstokens.ATConfidential,
-		Credential:  cca.cred,
-		IsAppCache:  o.account.IsZero(),
-		TenantID:    o.tenantID,
-		AuthnScheme: o.authnScheme,
-		Claims:      o.claims,
+		Scopes:             scopes,
+		Account:            o.account,
+		RequestType:        accesstokens.ATConfidential,
+		Credential:         cca.cred,
+		IsAppCache:         o.account.IsZero(),
+		TenantID:           o.tenantID,
+		AuthnScheme:        o.authnScheme,
+		Claims:             o.claims,
+		ClientClaims:       o.clientClaims,
+		ForceRefresh:       o.forceRefresh,
+		CacheKeyComponents: o.cacheKeyComponents,
 	}
 
 	return cca.acquireTokenSilentInternal(ctx, silentParameters)
@@ -647,8 +801,10 @@ func (cca Client) acquireTokenSilentInternal(ctx context.Context, silentParamete
 
 // acquireTokenByUsernamePasswordOptions contains optional configuration for AcquireTokenByUsernamePassword
 type acquireTokenByUsernamePasswordOptions struct {
-	claims, tenantID string
-	authnScheme      AuthenticationScheme
+	claims, tenantID   string
+	clientClaims       string
+	authnScheme        AuthenticationScheme
+	cacheKeyComponents map[string]string
 }
 
 // AcquireByUsernamePasswordOption is implemented by options for AcquireTokenByUsernamePassword
@@ -659,7 +815,7 @@ type AcquireByUsernamePasswordOption interface {
 // AcquireTokenByUsernamePassword acquires a security token from the authority, via Username/Password Authentication.
 // NOTE: this flow is NOT recommended.
 //
-// Options: [WithClaims], [WithTenantID]
+// Options: [WithClaims], [WithClaimsFromClient], [WithTenantID]
 func (cca Client) AcquireTokenByUsernamePassword(ctx context.Context, scopes []string, username, password string, opts ...AcquireByUsernamePasswordOption) (AuthResult, error) {
 	o := acquireTokenByUsernamePasswordOptions{}
 	if err := options.ApplyOptions(&o, opts); err != nil {
@@ -672,8 +828,12 @@ func (cca Client) AcquireTokenByUsernamePassword(ctx context.Context, scopes []s
 	authParams.Scopes = scopes
 	authParams.AuthorizationType = authority.ATUsernamePassword
 	authParams.Claims = o.claims
+	authParams.ClientClaims = o.clientClaims
 	authParams.Username = username
 	authParams.Password = password
+	if o.cacheKeyComponents != nil {
+		authParams.CacheKeyComponents = o.cacheKeyComponents
+	}
 	if o.authnScheme != nil {
 		authParams.AuthnScheme = o.authnScheme
 	}
@@ -688,6 +848,8 @@ func (cca Client) AcquireTokenByUsernamePassword(ctx context.Context, scopes []s
 // acquireTokenByAuthCodeOptions contains the optional parameters used to acquire an access token using the authorization code flow.
 type acquireTokenByAuthCodeOptions struct {
 	challenge, claims, tenantID string
+	clientClaims                string
+	cacheKeyComponents          map[string]string
 }
 
 // AcquireByAuthCodeOption is implemented by options for AcquireTokenByAuthCode
@@ -721,7 +883,7 @@ func WithChallenge(challenge string) interface {
 // AcquireTokenByAuthCode is a request to acquire a security token from the authority, using an authorization code.
 // The specified redirect URI must be the same URI that was used when the authorization code was requested.
 //
-// Options: [WithChallenge], [WithClaims], [WithTenantID]
+// Options: [WithChallenge], [WithClaims], [WithClaimsFromClient], [WithTenantID]
 func (cca Client) AcquireTokenByAuthCode(ctx context.Context, code string, redirectURI string, scopes []string, opts ...AcquireByAuthCodeOption) (AuthResult, error) {
 	o := acquireTokenByAuthCodeOptions{}
 	if err := options.ApplyOptions(&o, opts); err != nil {
@@ -729,14 +891,16 @@ func (cca Client) AcquireTokenByAuthCode(ctx context.Context, code string, redir
 	}
 
 	params := base.AcquireTokenAuthCodeParameters{
-		Scopes:      scopes,
-		Code:        code,
-		Challenge:   o.challenge,
-		Claims:      o.claims,
-		AppType:     accesstokens.ATConfidential,
-		Credential:  cca.cred, // This setting differs from public.Client.AcquireTokenByAuthCode
-		RedirectURI: redirectURI,
-		TenantID:    o.tenantID,
+		Scopes:             scopes,
+		Code:               code,
+		Challenge:          o.challenge,
+		Claims:             o.claims,
+		ClientClaims:       o.clientClaims,
+		AppType:            accesstokens.ATConfidential,
+		Credential:         cca.cred, // This setting differs from public.Client.AcquireTokenByAuthCode
+		RedirectURI:        redirectURI,
+		TenantID:           o.tenantID,
+		CacheKeyComponents: o.cacheKeyComponents,
 	}
 
 	return cca.base.AcquireTokenByAuthCode(ctx, params)
@@ -745,6 +909,8 @@ func (cca Client) AcquireTokenByAuthCode(ctx context.Context, code string, redir
 // acquireTokenByCredentialOptions contains optional configuration for AcquireTokenByCredential
 type acquireTokenByCredentialOptions struct {
 	claims, tenantID    string
+	clientClaims        string
+	forceRefresh        bool
 	authnScheme         AuthenticationScheme
 	extraBodyParameters map[string]string
 	cacheKeyComponents  map[string]string
@@ -755,9 +921,57 @@ type AcquireByCredentialOption interface {
 	acquireByCredOption()
 }
 
+// WithForceRefresh bypasses the cached access token, as if it had expired, for a
+// [Client.AcquireTokenByCredential], [Client.AcquireTokenSilent], or
+// [Client.AcquireTokenOnBehalfOf] call when forceRefresh is true.
+//
+// This is useful when a resource provider responds with HTTP 401 to indicate that
+// authentication must happen again. Inspect the resource's WWW-Authenticate response
+// headers for a "claims" parameter. If present, pass the decoded claims challenge to
+// [WithClaims], which also bypasses the cache, to respond to that specific challenge.
+// [Client.AcquireTokenSilent] does not accept claims challenges; use another acquisition
+// method that supports [WithClaims].
+//
+// When no claims challenge is returned, use WithForceRefresh to request authentication
+// again. It can also be useful after new roles or permissions have been provisioned.
+// Do not overuse this option: frequent forced authentication requests can cause
+// Microsoft Entra ID to throttle your application.
+//
+// False preserves the default cache behavior. This option does not invalidate caches
+// maintained by custom token providers or other libraries.
+func WithForceRefresh(forceRefresh bool) interface {
+	AcquireByCredentialOption
+	AcquireSilentOption
+	AcquireOnBehalfOfOption
+	options.CallOption
+} {
+	return struct {
+		AcquireByCredentialOption
+		AcquireSilentOption
+		AcquireOnBehalfOfOption
+		options.CallOption
+	}{
+		CallOption: options.NewCallOption(
+			func(a any) error {
+				switch t := a.(type) {
+				case *acquireTokenByCredentialOptions:
+					t.forceRefresh = forceRefresh
+				case *acquireTokenSilentOptions:
+					t.forceRefresh = forceRefresh
+				case *acquireTokenOnBehalfOfOptions:
+					t.forceRefresh = forceRefresh
+				default:
+					return fmt.Errorf("unexpected options type %T", a)
+				}
+				return nil
+			},
+		),
+	}
+}
+
 // AcquireTokenByCredential acquires a security token from the authority, using the client credentials grant.
 //
-// Options: [WithClaims], [WithTenantID], [WithFMIPath], [WithAttribute]
+// Options: [WithClaims], [WithClaimsFromClient], [WithForceRefresh], [WithTenantID], [WithFMIPath], [WithAttribute]
 func (cca Client) AcquireTokenByCredential(ctx context.Context, scopes []string, opts ...AcquireByCredentialOption) (AuthResult, error) {
 	o := acquireTokenByCredentialOptions{}
 	err := options.ApplyOptions(&o, opts)
@@ -771,12 +985,13 @@ func (cca Client) AcquireTokenByCredential(ctx context.Context, scopes []string,
 	authParams.Scopes = scopes
 	authParams.AuthorizationType = authority.ATClientCredentials
 	authParams.Claims = o.claims
+	authParams.ClientClaims = o.clientClaims
 	if o.authnScheme != nil {
 		authParams.AuthnScheme = o.authnScheme
 	}
 	authParams.ExtraBodyParameters = o.extraBodyParameters
 	authParams.CacheKeyComponents = o.cacheKeyComponents
-	if o.claims == "" {
+	if !o.forceRefresh && o.claims == "" {
 		silentParameters := base.AcquireTokenSilentParameters{
 			Scopes:              scopes,
 			Account:             Account{}, // empty account for app token
@@ -786,6 +1001,7 @@ func (cca Client) AcquireTokenByCredential(ctx context.Context, scopes []string,
 			TenantID:            o.tenantID,
 			AuthnScheme:         o.authnScheme,
 			Claims:              o.claims,
+			ClientClaims:        o.clientClaims,
 			ExtraBodyParameters: o.extraBodyParameters,
 			CacheKeyComponents:  o.cacheKeyComponents,
 		}
@@ -806,7 +1022,10 @@ func (cca Client) AcquireTokenByCredential(ctx context.Context, scopes []string,
 
 // acquireTokenOnBehalfOfOptions contains optional configuration for AcquireTokenOnBehalfOf
 type acquireTokenOnBehalfOfOptions struct {
-	claims, tenantID string
+	claims, tenantID   string
+	clientClaims       string
+	forceRefresh       bool
+	cacheKeyComponents map[string]string
 }
 
 // AcquireOnBehalfOfOption is implemented by options for AcquireTokenOnBehalfOf
@@ -817,18 +1036,26 @@ type AcquireOnBehalfOfOption interface {
 // AcquireTokenOnBehalfOf acquires a security token for an app using middle tier apps access token.
 // Refer https://docs.microsoft.com/en-us/azure/active-directory/develop/v2-oauth2-on-behalf-of-flow.
 //
-// Options: [WithClaims], [WithTenantID]
+// When the cached access token is expired or bypassed with [WithForceRefresh] or
+// [WithClaims], acquisition first tries a cached refresh token. If none is available
+// or redemption fails, it exchanges userAssertion using the on-behalf-of grant.
+// This is the existing MSAL Go renewal path, not a separate long-running OBO API.
+//
+// Options: [WithClaims], [WithClaimsFromClient], [WithForceRefresh], [WithTenantID]
 func (cca Client) AcquireTokenOnBehalfOf(ctx context.Context, userAssertion string, scopes []string, opts ...AcquireOnBehalfOfOption) (AuthResult, error) {
 	o := acquireTokenOnBehalfOfOptions{}
 	if err := options.ApplyOptions(&o, opts); err != nil {
 		return AuthResult{}, err
 	}
 	params := base.AcquireTokenOnBehalfOfParameters{
-		Scopes:        scopes,
-		UserAssertion: userAssertion,
-		Claims:        o.claims,
-		Credential:    cca.cred,
-		TenantID:      o.tenantID,
+		Scopes:             scopes,
+		UserAssertion:      userAssertion,
+		Claims:             o.claims,
+		ClientClaims:       o.clientClaims,
+		ForceRefresh:       o.forceRefresh,
+		Credential:         cca.cred,
+		TenantID:           o.tenantID,
+		CacheKeyComponents: o.cacheKeyComponents,
 	}
 	return cca.base.AcquireTokenOnBehalfOf(ctx, params)
 }
@@ -877,7 +1104,7 @@ func WithFMIPath(path string) interface {
 
 // WithAttribute specifies an identity attribute to include in the token request.
 // The attribute is sent as "attributes" in the request body and returned as "xmc_attr"
-// in the access token claims. This is sometimes used withFMIPath
+// in the access token claims. It can be used with or without [WithFMIPath].
 func WithAttribute(attrValue string) interface {
 	AcquireByCredentialOption
 	options.CallOption
@@ -893,6 +1120,10 @@ func WithAttribute(attrValue string) interface {
 					if t.extraBodyParameters == nil {
 						t.extraBodyParameters = make(map[string]string)
 					}
+					if t.cacheKeyComponents == nil {
+						t.cacheKeyComponents = make(map[string]string)
+					}
+					t.cacheKeyComponents["attributes"] = attrValue
 					t.extraBodyParameters["attributes"] = attrValue
 				default:
 					return fmt.Errorf("unexpected options type %T", a)
@@ -901,4 +1132,112 @@ func WithAttribute(attrValue string) interface {
 			},
 		),
 	}
+}
+
+// AcquireByUserFICOption is implemented by options for AcquireTokenByUserFederatedIdentityCredential.
+type AcquireByUserFICOption interface {
+	acquireByUserFICOption()
+}
+
+// acquireTokenByUserFICOptions contains optional configuration for AcquireTokenByUserFederatedIdentityCredential.
+type acquireTokenByUserFICOptions struct {
+	claims, tenantID   string
+	clientClaims       string
+	username           string
+	userObjectID       string
+	cacheKeyComponents map[string]string
+}
+
+// acquireByUserFICOption is a marker method that restricts option types to the user_fic API.
+func (acquireTokenByUserFICOptions) acquireByUserFICOption() {}
+
+// WithUserObjectID specifies the target user by their object ID (OID) for the user_fic flow.
+// This is mutually exclusive with WithUserFICUsername.
+func WithUserObjectID(oid string) interface {
+	AcquireByUserFICOption
+	options.CallOption
+} {
+	return struct {
+		AcquireByUserFICOption
+		options.CallOption
+	}{
+		CallOption: options.NewCallOption(
+			func(a any) error {
+				switch t := a.(type) {
+				case *acquireTokenByUserFICOptions:
+					t.userObjectID = oid
+				default:
+					return fmt.Errorf("unexpected options type %T", a)
+				}
+				return nil
+			},
+		),
+	}
+}
+
+// WithUserFICUsername specifies the target user by their UPN (username) for the user_fic flow.
+// This is mutually exclusive with WithUserObjectID.
+func WithUserFICUsername(username string) interface {
+	AcquireByUserFICOption
+	options.CallOption
+} {
+	return struct {
+		AcquireByUserFICOption
+		options.CallOption
+	}{
+		CallOption: options.NewCallOption(
+			func(a any) error {
+				switch t := a.(type) {
+				case *acquireTokenByUserFICOptions:
+					t.username = username
+				default:
+					return fmt.Errorf("unexpected options type %T", a)
+				}
+				return nil
+			},
+		),
+	}
+}
+
+// AcquireTokenByUserFederatedIdentityCredential acquires a user-scoped token using the user_fic grant type.
+// This exchanges a federated identity credential (assertion) for a user token, enabling an agent
+// to act on behalf of a user. The result includes an Account that can be used with
+// [Client.AcquireTokenSilent] for subsequent cached access.
+//
+// Parameters:
+//   - ctx: Context for the request.
+//   - scopes: Scopes requested for the token.
+//   - assertion: The federated identity credential (instance token) to exchange.
+//   - opts: Options including user identification (exactly one of WithUserObjectID or WithUserFICUsername
+//     is required), [WithClaims], [WithClaimsFromClient], [WithTenantID].
+//
+// Options: [WithUserObjectID], [WithUserFICUsername], [WithClaims], [WithClaimsFromClient], [WithTenantID]
+func (cca Client) AcquireTokenByUserFederatedIdentityCredential(ctx context.Context, scopes []string, assertion string, opts ...AcquireByUserFICOption) (AuthResult, error) {
+	o := acquireTokenByUserFICOptions{}
+	if err := options.ApplyOptions(&o, opts); err != nil {
+		return AuthResult{}, err
+	}
+
+	if assertion == "" {
+		return AuthResult{}, errors.New("assertion must not be empty")
+	}
+	if o.username == "" && o.userObjectID == "" {
+		return AuthResult{}, errors.New("exactly one of WithUserObjectID or WithUserFICUsername must be specified")
+	}
+	if o.username != "" && o.userObjectID != "" {
+		return AuthResult{}, errors.New("WithUserObjectID and WithUserFICUsername are mutually exclusive")
+	}
+
+	params := base.AcquireTokenByUserFICParameters{
+		Scopes:                          scopes,
+		Claims:                          o.claims,
+		ClientClaims:                    o.clientClaims,
+		Credential:                      cca.cred,
+		TenantID:                        o.tenantID,
+		UserFederatedIdentityCredential: assertion,
+		Username:                        o.username,
+		UserObjectID:                    o.userObjectID,
+		CacheKeyComponents:              o.cacheKeyComponents,
+	}
+	return cca.base.AcquireTokenByUserFIC(ctx, params)
 }

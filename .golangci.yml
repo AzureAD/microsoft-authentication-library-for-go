@@ -1,12 +1,15 @@
+version: "2"
+
 linters:
-  # enabled in addition to default
+  # enabled in addition to the v2 defaults
   enable:
     - gosec
-
-issues:
-  # Excluding configuration per-path, per-linter, per-text and per-source
-  exclude-rules:
-    # Exclude some linters from running on tests files.
-    - path: _test\.go
-      linters:
-        - gosec
+  exclusions:
+    # Excluding configuration per-path, per-linter, per-text and per-source
+    rules:
+      # Test fixtures intentionally use fake credential-like values and marshal
+      # fake access tokens. Keep those false positives narrow by rule.
+      - path: _test\.go
+        linters:
+          - gosec
+        text: "G101|G117"

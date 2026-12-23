@@ -14,6 +14,8 @@ package accesstokens
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 
 	/* #nosec */
 	"crypto/sha1"
@@ -110,6 +112,7 @@ func (c *Credential) JWT(ctx context.Context, authParams authority.AuthParams) (
 		options := exported.AssertionRequestOptions{
 			ClientID:      authParams.ClientID,
 			TokenEndpoint: authParams.Endpoints.TokenEndpoint,
+			FMIPath:       authParams.ExtraBodyParameters["fmi_path"],
 		}
 		return c.AssertionCallback(ctx, options)
 	}
@@ -127,8 +130,24 @@ func (c *Credential) JWT(ctx context.Context, authParams authority.AuthParams) (
 
 	var signingMethod jwt.SigningMethod = jwt.SigningMethodPS256
 	thumbprintKey := "x5t#S256"
-
-	if isADFSorDSTS {
+	encoding := base64.StdEncoding // preserve the existing RSA thumbprint encoding
+	if key, ok := c.Key.(*ecdsa.PrivateKey); ok {
+		encoding = base64.RawURLEncoding
+		certKey, ok := c.Cert.PublicKey.(*ecdsa.PublicKey)
+		if !ok || !key.PublicKey.Equal(certKey) {
+			return "", fmt.Errorf("EC private key doesn't match certificate")
+		}
+		switch certKey.Curve {
+		case elliptic.P256():
+			signingMethod = jwt.SigningMethodES256
+		case elliptic.P384():
+			signingMethod = jwt.SigningMethodES384
+		case elliptic.P521():
+			signingMethod = jwt.SigningMethodES512
+		default:
+			return "", fmt.Errorf("unsupported EC certificate curve")
+		}
+	} else if isADFSorDSTS {
 		signingMethod = jwt.SigningMethodRS256
 		thumbprintKey = "x5t"
 	}
@@ -137,7 +156,7 @@ func (c *Credential) JWT(ctx context.Context, authParams authority.AuthParams) (
 	token.Header = map[string]interface{}{
 		"alg":         signingMethod.Alg(),
 		"typ":         "JWT",
-		thumbprintKey: base64.StdEncoding.EncodeToString(thumbprint(c.Cert, signingMethod.Alg())),
+		thumbprintKey: encoding.EncodeToString(thumbprint(c.Cert, signingMethod.Alg())),
 	}
 
 	if authParams.SendX5C {
@@ -340,6 +359,44 @@ func (c Client) FromUserAssertionClientCertificate(ctx context.Context, authPara
 	return c.doTokenResp(ctx, authParameters, qv)
 }
 
+// FromUserFederatedIdentityCredential acquires a user-scoped token using the user_fic grant type.
+// This exchanges a federated identity credential for a user token.
+func (c Client) FromUserFederatedIdentityCredential(ctx context.Context, authParameters authority.AuthParams, cred *Credential) (TokenResponse, error) {
+	if cred.Secret == "" && cred.Cert == nil && cred.AssertionCallback == nil {
+		return TokenResponse{}, fmt.Errorf("user_fic requires a client secret or assertion credential; token provider credentials are not supported")
+	}
+	qv := url.Values{}
+	if err := addClaims(qv, authParameters); err != nil {
+		return TokenResponse{}, err
+	}
+	qv.Set(grantType, grant.UserFIC)
+	qv.Set(clientID, authParameters.ClientID)
+	qv.Set("user_federated_identity_credential", authParameters.UserFederatedIdentityCredential)
+	qv.Set(clientInfo, clientInfoVal)
+
+	// Set user identifier: either user_id (OID) or username (UPN)
+	if authParameters.UserObjectID != "" {
+		qv.Set("user_id", authParameters.UserObjectID)
+	} else if authParameters.Username != "" {
+		qv.Set("username", authParameters.Username)
+	}
+
+	addScopeQueryParam(qv, authParameters)
+	addExtraBodyParameters(ctx, qv, authParameters)
+
+	credParams, err := prepURLVals(ctx, cred, authParameters)
+	if err != nil {
+		return TokenResponse{}, err
+	}
+	for k, vs := range credParams {
+		for _, v := range vs {
+			qv.Set(k, v)
+		}
+	}
+
+	return c.doTokenResp(ctx, authParameters, qv)
+}
+
 func (c Client) DeviceCodeResult(ctx context.Context, authParameters authority.AuthParams) (DeviceCodeResult, error) {
 	qv := url.Values{}
 	if err := addClaims(qv, authParameters); err != nil {
@@ -348,7 +405,7 @@ func (c Client) DeviceCodeResult(ctx context.Context, authParameters authority.A
 	qv.Set(clientID, authParameters.ClientID)
 	addScopeQueryParam(qv, authParameters)
 
-	endpoint := strings.Replace(authParameters.Endpoints.TokenEndpoint, "token", "devicecode", -1)
+	endpoint := strings.ReplaceAll(authParameters.Endpoints.TokenEndpoint, "token", "devicecode")
 
 	resp := DeviceCodeResponse{}
 	err := c.Comm.URLFormCall(ctx, endpoint, qv, &resp)

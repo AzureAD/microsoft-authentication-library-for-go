@@ -16,6 +16,8 @@ Quick links:
 ## Installation
 
 ### Setting up Go
+MSAL Go requires Go 1.25 or newer.
+
 To install Go, visit [this link](https://golang.org/dl/).
 
 ### Installing MSAL Go
@@ -23,6 +25,10 @@ To install Go, visit [this link](https://golang.org/dl/).
 
 ## Usage
 Before using MSAL Go, you will need to [register your application with the Microsoft identity platform](https://docs.microsoft.com/azure/active-directory/develop/quickstart-v2-register-an-app).
+
+### Certificate credentials
+
+Use `confidential.CertFromPEM` and `confidential.NewCredFromCert` with a registered RSA certificate or a named P-256, P-384, or P-521 ECDSA certificate. EC keys may be unencrypted PKCS#8 or SEC1. The curve selects ES256, ES384, or ES512, with an unpadded base64url SHA-256 leaf thumbprint (`x5t#S256`). Use `confidential.WithX5C()` only when the identity provider requires the leaf-first certificate chain.
 
 ### Acquiring Tokens
 
@@ -127,6 +133,23 @@ Acquiring tokens with MSAL Go follows this general pattern. There might be some 
 	}
     accessToken := result.AccessToken
     ```
+
+## Loading Certificates from PEM
+
+`confidential.CertFromPEM` loads a certificate and an **unencrypted** private key from PEM data for
+use with `NewCredFromCert`.
+
+> **Security note — encrypted PEM is not supported:** `CertFromPEM` rejects legacy RFC 1423
+> encrypted PEM blocks (those with a `DEK-Info` header, e.g. `DEK-Info: DES-EDE3-CBC,...`) with an
+> error. That format relies on a weak key derivation function (a single MD5 iteration) and obsolete
+> DES/3DES ciphers, which provide little protection against offline password-guessing attacks.
+>
+> Provide the private key **unencrypted** and protect it with filesystem permissions. You can strip
+> legacy encryption with OpenSSL:
+>
+> ```sh
+> openssl pkcs8 -topk8 -nocrypt -in legacy.key -out key.pem
+> ```
 
 ## Community Help and Support
 

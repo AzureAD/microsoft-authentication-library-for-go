@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 
+	msalerrors "github.com/AzureAD/microsoft-authentication-library-for-go/apps/errors"
 	"github.com/kylelemons/godebug/pretty"
 )
 
@@ -29,6 +31,35 @@ type fakeJSONCaller struct {
 	gotQV       url.Values
 	gotBody     interface{}
 	gotResp     interface{}
+}
+
+type trackingBody struct {
+	read   bool
+	closed bool
+}
+
+func (b *trackingBody) Read([]byte) (int, error) {
+	b.read = true
+	return 0, io.EOF
+}
+
+func (b *trackingBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+type regionTransport struct {
+	bodies []*trackingBody
+}
+
+func (t *regionTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	body := &trackingBody{}
+	t.bodies = append(t.bodies, body)
+	return &http.Response{
+		StatusCode: http.StatusInternalServerError,
+		Body:       body,
+		Header:     make(http.Header),
+	}, nil
 }
 
 func (f *fakeJSONCaller) JSONCall(ctx context.Context, endpoint string, headers http.Header, qv url.Values, body, resp interface{}) error {
@@ -64,7 +95,7 @@ func (f *fakeJSONCaller) compare(endpoint string, headers http.Header, qv url.Va
 		return fmt.Errorf("body -want/+got:\n%s", diff)
 	}
 	gotValue := reflect.ValueOf(f.gotResp)
-	if gotValue.Kind() != reflect.Ptr {
+	if gotValue.Kind() != reflect.Pointer {
 		return fmt.Errorf("resp cannot be a non-pointer type")
 	}
 	gotValue = gotValue.Elem()
@@ -268,33 +299,101 @@ func TestAADInstanceDiscovery(t *testing.T) {
 func TestAADInstanceDiscoveryWithRegion(t *testing.T) {
 	client := Client{&fakeJSONCaller{}}
 	region := "region"
-	discoveryPath := "tenant/v2.0/.well-known/openid-configuration"
-	publicCloudEndpoint := fmt.Sprintf("https://%s.login.microsoft.com/%s", region, discoveryPath)
-	for _, test := range []struct{ host, expectedEndpoint string }{
-		{"login.chinacloudapi.cn", fmt.Sprintf("https://%s.login.chinacloudapi.cn/%s", region, discoveryPath)},
-		{"login.microsoft.com", publicCloudEndpoint},
-		{"login.microsoftonline.com", publicCloudEndpoint},
-		{"login.windows.net", publicCloudEndpoint},
-		{"login.windows-ppe.net", fmt.Sprintf("https://%s.login.windows-ppe.net/%s", region, discoveryPath)},
-		{"sts.windows.net", publicCloudEndpoint},
+	for _, test := range []struct {
+		host                 string
+		expectedRegionalHost string
+		expectedAliases      []string
+	}{
+		{"login.microsoft.com", "region.login.microsoft.com", []string{"region.login.microsoft.com", "login.microsoft.com"}},
+		{"login.microsoftonline.com", "region.login.microsoft.com", []string{"region.login.microsoft.com", "login.microsoftonline.com"}},
+		{"login.windows.net", "region.login.microsoft.com", []string{"region.login.microsoft.com", "login.windows.net"}},
+		{"sts.windows.net", "region.login.microsoft.com", []string{"region.login.microsoft.com", "sts.windows.net"}},
+		{"login.partner.microsoftonline.cn", "region.login.partner.microsoftonline.cn", []string{"region.login.partner.microsoftonline.cn", "login.partner.microsoftonline.cn"}},
+		{"login.chinacloudapi.cn", "region.login.partner.microsoftonline.cn", []string{"region.login.partner.microsoftonline.cn", "login.partner.microsoftonline.cn", "login.chinacloudapi.cn"}},
+		{"login.microsoftonline.us", "region.login.microsoftonline.us", []string{"region.login.microsoftonline.us", "login.microsoftonline.us"}},
+		{"login.usgovcloudapi.net", "region.login.microsoftonline.us", []string{"region.login.microsoftonline.us", "login.microsoftonline.us", "login.usgovcloudapi.net"}},
+		{"login.sovcloud-identity.fr", "region.login.sovcloud-identity.fr", []string{"region.login.sovcloud-identity.fr", "login.sovcloud-identity.fr"}},
+		{"login.windows-ppe.net", "region.login.windows-ppe.net", []string{"region.login.windows-ppe.net", "login.windows-ppe.net"}},
 	} {
 		t.Run(test.host, func(t *testing.T) {
 			authInfo := Info{Host: test.host, Tenant: "tenant", Region: region}
 			resp, err := client.AADInstanceDiscovery(context.Background(), authInfo)
 			if err != nil {
-				t.Errorf("AADInstanceDiscoveryWithRegion failing with %s", err)
+				t.Fatalf("AADInstanceDiscoveryWithRegion failed: %v", err)
 			}
-			expectedPreferredNetwork := fmt.Sprintf("%v.%v", region, test.host)
-			expectedPreferredCache := test.host
-			if resp.TenantDiscoveryEndpoint != test.expectedEndpoint {
-				t.Errorf("AADInstanceDiscoveryWithRegion incorrect TenantDiscoveryEndpoint: got: %s, want: %s", resp.TenantDiscoveryEndpoint, test.expectedEndpoint)
+			expectedEndpoint := fmt.Sprintf("https://%s/tenant/v2.0/.well-known/openid-configuration", test.expectedRegionalHost)
+			if resp.TenantDiscoveryEndpoint != expectedEndpoint {
+				t.Errorf("TenantDiscoveryEndpoint = %q, want %q", resp.TenantDiscoveryEndpoint, expectedEndpoint)
 			}
-			if resp.Metadata[0].PreferredNetwork != expectedPreferredNetwork {
-				t.Errorf("AADInstanceDiscoveryWithRegion incorrect Preferred Network got: %s, want: %s", resp.Metadata[0].PreferredNetwork, expectedPreferredNetwork)
+			if len(resp.Metadata) != 1 {
+				t.Fatalf("len(Metadata) = %d, want 1", len(resp.Metadata))
 			}
-			if resp.Metadata[0].PreferredCache != expectedPreferredCache {
-				t.Errorf("AADInstanceDiscoveryWithRegion incorrect Preferred Cache got: %s, want: %s", resp.Metadata[0].PreferredCache, expectedPreferredCache)
+			metadata := resp.Metadata[0]
+			if metadata.PreferredNetwork != test.expectedRegionalHost {
+				t.Errorf("PreferredNetwork = %q, want %q", metadata.PreferredNetwork, test.expectedRegionalHost)
+			}
+			if metadata.PreferredCache != test.host {
+				t.Errorf("PreferredCache = %q, want %q", metadata.PreferredCache, test.host)
+			}
+			if !reflect.DeepEqual(metadata.Aliases, test.expectedAliases) {
+				t.Errorf("Aliases = %v, want %v", metadata.Aliases, test.expectedAliases)
+			}
+		})
+	}
+}
 
+func TestAADInstanceDiscoveryInvalidRegion(t *testing.T) {
+	client := Client{&fakeJSONCaller{}}
+	for _, test := range []struct {
+		desc, region string
+	}{
+		{"contains dot", "east.us"},
+		{"contains slash", "east/us"},
+		{"contains uppercase", "EastUS"},
+		{"contains space", "east us"},
+		{"starts with digit", "1eastus"},
+		{"starts with hyphen", "-eastus"},
+		{"ends with hyphen", "eastus-"},
+		{"contains underscore", "east_us"},
+		{"contains special char", "east$us"},
+		{"path traversal attempt", "../evil"},
+		{"URL", "https://eastus.example.com"},
+		{"port", "eastus:443"},
+		{"whitespace", " eastus"},
+		{"tab", "eastus\t"},
+		{"Unicode", "eastusé"},
+		{"too long", "a" + strings.Repeat("b", 63)},
+	} {
+		t.Run(test.desc, func(t *testing.T) {
+			authInfo := Info{Host: "login.microsoft.com", Tenant: "tenant", Region: test.region}
+			_, err := client.AADInstanceDiscovery(context.Background(), authInfo)
+			if err == nil {
+				t.Fatalf("AADInstanceDiscovery(%q): expected error, got nil", test.region)
+			}
+			if !strings.Contains(err.Error(), "invalid region") {
+				t.Errorf("AADInstanceDiscovery(%q): expected 'invalid region' error, got: %v", test.region, err)
+			}
+		})
+	}
+}
+
+func TestAADInstanceDiscoveryValidRegion(t *testing.T) {
+	client := Client{&fakeJSONCaller{}}
+	for _, region := range []string{
+		"eastus",
+		"westus2",
+		"east-us-2",
+		"centralus",
+		"a",
+		"a1",
+		"a-1",
+		"a" + strings.Repeat("b", 61),
+	} {
+		t.Run(region, func(t *testing.T) {
+			authInfo := Info{Host: "login.microsoft.com", Tenant: "tenant", Region: region}
+			_, err := client.AADInstanceDiscovery(context.Background(), authInfo)
+			if err != nil {
+				t.Errorf("AADInstanceDiscovery(%q): unexpected error: %v", region, err)
 			}
 		})
 	}
@@ -377,6 +476,8 @@ func TestAuthParamsWithTenant(t *testing.T) {
 		"can't override tenant for ADFS ever":   {authority: host + "adfs", tenant: uuid1, expectError: true},
 		"can't override tenant for dSTS ever":   {authority: host + "dstsv2/" + DSTSTenant, tenant: uuid1, expectError: true},
 		"can't override AAD tenant consumers":   {authority: host + "consumers", tenant: uuid1, expectError: true},
+
+		"path traversal does not change host": {authority: host + uuid1, tenant: "../../other.com/tenant", expectedAuthority: host + "other.com/tenant"},
 	}
 
 	for name, test := range tests {
@@ -434,9 +535,9 @@ func TestAuthParamsWithTenant(t *testing.T) {
 
 func TestMergeCapabilitiesAndClaims(t *testing.T) {
 	for _, test := range []struct {
-		capabilities              []string
-		challenge, desc, expected string
-		err                       bool
+		capabilities                            []string
+		challenge, clientClaims, desc, expected string
+		err                                     bool
 	}{
 		{
 			desc:     "no capabilities or challenge",
@@ -476,12 +577,48 @@ func TestMergeCapabilitiesAndClaims(t *testing.T) {
 			challenge:    `{"id_token":{"auth_time":{"essential":true}},"access_token":{"nbf":{"essential":true, "value":"42"}}}`,
 			expected:     `{"id_token":{"auth_time":{"essential":true}},"access_token":{"nbf":{"essential":true, "value":"42"},"xms_cc":{"values":["cp1","cp2"]}}}`,
 		},
+		{
+			desc:         "only client claims",
+			clientClaims: `{"access_token":{"xms_az_nwperimid":{"essential":true}}}`,
+			expected:     `{"access_token":{"xms_az_nwperimid":{"essential":true}}}`,
+		},
+		{
+			desc:         "server and client claims, non-overlapping",
+			challenge:    `{"id_token":{"auth_time":{"essential":true}}}`,
+			clientClaims: `{"access_token":{"xms_az_nwperimid":{"essential":true}}}`,
+			expected:     `{"id_token":{"auth_time":{"essential":true}},"access_token":{"xms_az_nwperimid":{"essential":true}}}`,
+		},
+		{
+			desc:         "server and client claims, overlapping - client wins",
+			challenge:    `{"access_token":{"nbf":{"value":"server"}}}`,
+			clientClaims: `{"access_token":{"nbf":{"value":"client"}}}`,
+			expected:     `{"access_token":{"nbf":{"value":"client"}}}`,
+		},
+		{
+			desc:         "capabilities and client claims",
+			capabilities: []string{"cp1"},
+			clientClaims: `{"access_token":{"xms_az_nwperimid":{"essential":true}}}`,
+			expected:     `{"access_token":{"xms_az_nwperimid":{"essential":true},"xms_cc":{"values":["cp1"]}}}`,
+		},
+		{
+			desc:         "capabilities, server claims and client claims",
+			capabilities: []string{"cp1"},
+			challenge:    `{"id_token":{"auth_time":{"essential":true}}}`,
+			clientClaims: `{"access_token":{"xms_az_nwperimid":{"essential":true}}}`,
+			expected:     `{"id_token":{"auth_time":{"essential":true}},"access_token":{"xms_az_nwperimid":{"essential":true},"xms_cc":{"values":["cp1"]}}}`,
+		},
+		{
+			desc:         "invalid client claims",
+			capabilities: []string{"cp1"},
+			clientClaims: "not-json",
+			err:          true,
+		},
 	} {
 		cpb, err := NewClientCapabilities(test.capabilities)
 		if err != nil {
 			t.Fatal(err)
 		}
-		ap := AuthParams{Capabilities: cpb, Claims: test.challenge}
+		ap := AuthParams{Capabilities: cpb, Claims: test.challenge, ClientClaims: test.clientClaims}
 		t.Run(test.desc, func(t *testing.T) {
 			var expected map[string]any
 			if err := json.Unmarshal([]byte(test.expected), &expected); err != nil && test.expected != "" {
@@ -508,6 +645,103 @@ func TestMergeCapabilitiesAndClaims(t *testing.T) {
 	}
 }
 
+// Test_mergeClaims covers the string-level claims merge that combines server-issued (WithClaims)
+// and client-originated (WithClaimsFromClient) claims. Ported from the .NET ClaimsHelperTests.
+func Test_mergeClaims(t *testing.T) {
+	for _, test := range []struct {
+		desc             string
+		claims1, claims2 string
+		expected         string // compared as JSON when non-empty
+		err              bool
+	}{
+		{
+			desc:     "both empty returns empty",
+			expected: "",
+		},
+		{
+			desc:     "first empty returns second verbatim",
+			claims2:  `{"a":1}`,
+			expected: `{"a":1}`,
+		},
+		{
+			desc:     "second empty returns first verbatim",
+			claims1:  `{"a":1}`,
+			expected: `{"a":1}`,
+		},
+		{
+			desc:     "non-overlapping keys are merged",
+			claims1:  `{"nsp":{"essential":true}}`,
+			claims2:  `{"userinfo":{"given_name":{"essential":true}}}`,
+			expected: `{"nsp":{"essential":true},"userinfo":{"given_name":{"essential":true}}}`,
+		},
+		{
+			desc:     "overlapping keys - second object wins",
+			claims1:  `{"nsp":{"value":"v1"}}`,
+			claims2:  `{"nsp":{"value":"v2"}}`,
+			expected: `{"nsp":{"value":"v2"}}`,
+		},
+		{
+			desc:     "nested objects deep-merge",
+			claims1:  `{"access_token":{"a":{"essential":true}}}`,
+			claims2:  `{"access_token":{"b":{"essential":true}}}`,
+			expected: `{"access_token":{"a":{"essential":true},"b":{"essential":true}}}`,
+		},
+		{
+			desc:    "invalid JSON is an error",
+			claims1: "not-json",
+			claims2: `{"a":1}`,
+			err:     true,
+		},
+		{
+			desc:    "valid JSON array is not an object - error",
+			claims1: "[]",
+			claims2: `{"a":1}`,
+			err:     true,
+		},
+		{
+			desc:    "valid JSON string is not an object - error",
+			claims1: `"string"`,
+			claims2: `{"a":1}`,
+			err:     true,
+		},
+		{
+			desc:    "literal null is not an object - error",
+			claims1: "null",
+			claims2: `{"a":1}`,
+			err:     true,
+		},
+	} {
+		t.Run(test.desc, func(t *testing.T) {
+			got, err := mergeClaims(test.claims1, test.claims2)
+			if test.err {
+				if err == nil {
+					t.Fatalf("mergeClaims(%q, %q): expected error, got nil", test.claims1, test.claims2)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("mergeClaims(%q, %q): unexpected error: %v", test.claims1, test.claims2, err)
+			}
+			if test.expected == "" {
+				if got != "" {
+					t.Fatalf("expected empty result, got %q", got)
+				}
+				return
+			}
+			var wantMap, gotMap map[string]any
+			if err := json.Unmarshal([]byte(test.expected), &wantMap); err != nil {
+				t.Fatalf("test bug: expected is not valid JSON: %v", err)
+			}
+			if err := json.Unmarshal([]byte(got), &gotMap); err != nil {
+				t.Fatalf("result is not valid JSON: %v (%q)", err, got)
+			}
+			if !reflect.DeepEqual(wantMap, gotMap) {
+				t.Fatalf("mergeClaims(%q, %q) = %q, want %q", test.claims1, test.claims2, got, test.expected)
+			}
+		})
+	}
+}
+
 func TestTenantDiscoveryValidateIssuer(t *testing.T) {
 	tests := []struct {
 		desc        string
@@ -526,6 +760,12 @@ func TestTenantDiscoveryValidateIssuer(t *testing.T) {
 			desc:        "issuer matches authority with trailing slash in authority",
 			issuer:      "https://login.microsoftonline.com/tenant-id",
 			authority:   "https://login.microsoftonline.com/tenant-id/",
+			expectError: false,
+		},
+		{
+			desc:        "issuer host matches authority case-insensitively",
+			issuer:      "https://LOGIN.MICROSOFTONLINE.COM/tenant-id",
+			authority:   "https://login.microsoftonline.com/tenant-id",
 			expectError: false,
 		},
 		{
@@ -593,6 +833,13 @@ func TestTenantDiscoveryValidateIssuer(t *testing.T) {
 			expectError: false,
 		},
 		{
+			desc:        "issuer matches an alias case-insensitively",
+			issuer:      "https://ALIAS1.EXAMPLE.COM/tenant-id",
+			authority:   "https://contoso.com/tenant-id",
+			aliases:     map[string]bool{"alias1.example.com": true},
+			expectError: false,
+		},
+		{
 			desc:        "issuer doesn't match any alias",
 			issuer:      "https://unknown.example.com/tenant-id",
 			authority:   "https://contoso.com/tenant-id",
@@ -609,7 +856,7 @@ func TestTenantDiscoveryValidateIssuer(t *testing.T) {
 		// Test cases for regional authority scenarios where instance discovery isn't performed
 		{
 			desc:        "regional authority with trusted issuer host (no aliases)",
-			issuer:      "https://login.microsoftonline.com/tenant-id",
+			issuer:      "https://LOGIN.MICROSOFTONLINE.COM/tenant-id",
 			authority:   "https://westus2.login.microsoft.com/tenant-id",
 			aliases:     nil,
 			expectError: false,
@@ -642,8 +889,8 @@ func TestTenantDiscoveryValidateIssuer(t *testing.T) {
 			aliases:     nil,
 			expectError: false,
 		}, {
-			desc:        "regional authority subdomain with matching trusted issuer",
-			issuer:      "https://login.dummy-uri.com/tenant-id",
+			desc:        "regional authority subdomain matches issuer case-insensitively",
+			issuer:      "https://LOGIN.DUMMY-URI.COM/tenant-id",
 			authority:   "https://region.login.dummy-uri.com/tenant-id",
 			aliases:     nil,
 			expectError: false,
@@ -687,6 +934,10 @@ func TestTrustedHost(t *testing.T) {
 		{"login.microsoftonline.us", true},
 		{"login.usgovcloudapi.net", true},
 		{"login-us.microsoftonline.com", true},
+		// Sovereign clouds (Bleu, Delos, GovSG)
+		{"login.sovcloud-identity.fr", true},
+		{"login.sovcloud-identity.de", true},
+		{"login.sovcloud-identity.sg", true},
 		// Untrusted hosts
 		{"malicious.example.com", false},
 		{"fake-login.microsoftonline.com", false},
@@ -701,5 +952,233 @@ func TestTrustedHost(t *testing.T) {
 				t.Errorf("TrustedHost(%q) = %v, want %v", test.host, result, test.expectedTrust)
 			}
 		})
+	}
+}
+
+// TestAADInstanceDiscoverySovereignRouting verifies that sovereign cloud hosts
+// (Bleu, Delos, GovSG) use themselves as the discovery endpoint rather than
+// falling back to login.microsoftonline.com. Without this, discovery would
+// fail because the default host doesn't have metadata for sovereign clouds.
+func TestAADInstanceDiscoverySovereignRouting(t *testing.T) {
+	sovereignHosts := []string{
+		"login.sovcloud-identity.fr",
+		"login.sovcloud-identity.de",
+		"login.sovcloud-identity.sg",
+	}
+
+	for _, host := range sovereignHosts {
+		t.Run(host, func(t *testing.T) {
+			fake := &fakeJSONCaller{}
+			client := Client{fake}
+
+			authInfo := Info{Host: host, Tenant: "tenant"}
+			_, err := client.AADInstanceDiscovery(context.Background(), authInfo)
+			if err != nil {
+				t.Fatalf("AADInstanceDiscovery(%s): unexpected error: %v", host, err)
+			}
+
+			expectedEndpoint := fmt.Sprintf(aadInstanceDiscoveryEndpoint, host)
+			if fake.gotEndpoint != expectedEndpoint {
+				t.Errorf("expected discovery endpoint %s, got %s", expectedEndpoint, fake.gotEndpoint)
+			}
+		})
+	}
+}
+
+// TestAADInstanceDiscoverySovereignWithRegion verifies that regional endpoints for
+// sovereign clouds use the {region}.{host} pattern, matching the behavior for
+// other trusted hosts. The PreferredCache should remain the non-regional host.
+func TestAADInstanceDiscoverySovereignWithRegion(t *testing.T) {
+	client := Client{&fakeJSONCaller{}}
+	region := "westeurope"
+	sovereignHosts := []string{
+		"login.sovcloud-identity.fr",
+		"login.sovcloud-identity.de",
+		"login.sovcloud-identity.sg",
+	}
+
+	for _, host := range sovereignHosts {
+		t.Run(host, func(t *testing.T) {
+			authInfo := Info{Host: host, Tenant: "tenant", Region: region}
+			resp, err := client.AADInstanceDiscovery(context.Background(), authInfo)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			expectedPreferredNetwork := fmt.Sprintf("%s.%s", region, host)
+			if resp.Metadata[0].PreferredNetwork != expectedPreferredNetwork {
+				t.Errorf("PreferredNetwork = %s, want %s", resp.Metadata[0].PreferredNetwork, expectedPreferredNetwork)
+			}
+			if resp.Metadata[0].PreferredCache != host {
+				t.Errorf("PreferredCache = %s, want %s", resp.Metadata[0].PreferredCache, host)
+			}
+		})
+	}
+}
+
+// TestAADInstanceDiscoveryInvalidInstance verifies that when the discovery endpoint
+// returns HTTP 400 with "invalid_instance" in the error body, the error message
+// contains "invalid_instance". This distinction is critical because the storage
+// layer uses it to decide whether to fall back (transient errors) or propagate
+// (genuinely invalid authority).
+func TestAADInstanceDiscoveryInvalidInstance(t *testing.T) {
+	// fakeCallErrCaller returns a CallErr with a configurable status code and body,
+	// simulating a real HTTP error response from the discovery endpoint.
+	fakeCaller := &fakeCallErrCaller{
+		statusCode: http.StatusBadRequest,
+		body:       `{"error": "invalid_instance", "error_description": "AADSTS50049: Unknown instance"}`,
+	}
+	client := Client{fakeCaller}
+
+	authInfo := Info{Host: "bogus.example.com", Tenant: "tenant"}
+	_, err := client.AADInstanceDiscovery(context.Background(), authInfo)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+
+	// The error message should contain "invalid_instance"
+	if !strings.Contains(err.Error(), "invalid_instance") {
+		t.Fatalf("expected error containing 'invalid_instance', got: %v", err)
+	}
+}
+
+// TestAADInstanceDiscoveryNonInvalidServiceError verifies that HTTP errors other
+// than invalid_instance (e.g., 500 server errors) are returned as regular errors
+// without "invalid_instance" in the message. The storage layer relies on this to
+// apply fallback caching for transient failures.
+func TestAADInstanceDiscoveryNonInvalidServiceError(t *testing.T) {
+	fakeCaller := &fakeCallErrCaller{
+		statusCode: http.StatusInternalServerError,
+		body:       `{"error": "server_error"}`,
+	}
+	client := Client{fakeCaller}
+
+	authInfo := Info{Host: "login.microsoftonline.com", Tenant: "tenant"}
+	_, err := client.AADInstanceDiscovery(context.Background(), authInfo)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+
+	// Should NOT contain "invalid_instance" prefix added by the wrapping logic
+	if strings.Contains(err.Error(), "invalid_instance: the authority host") {
+		t.Fatal("HTTP 500 should not be wrapped as an invalid_instance error")
+	}
+}
+
+// fakeCallErrCaller simulates the HTTP layer returning a CallErr with a specific
+// status code and response body, as comm.do() would for non-200 responses.
+type fakeCallErrCaller struct {
+	statusCode int
+	body       string
+
+	gotEndpoint string
+}
+
+func (f *fakeCallErrCaller) JSONCall(ctx context.Context, endpoint string, headers http.Header, qv url.Values, body, resp interface{}) error {
+	f.gotEndpoint = endpoint
+	return msalerrors.CallErr{
+		Req: &http.Request{URL: &url.URL{Path: endpoint}},
+		Resp: &http.Response{
+			StatusCode: f.statusCode,
+			Body:       io.NopCloser(strings.NewReader(f.body)),
+		},
+		Err: fmt.Errorf("http call(%s)(GET) error: reply status code was %d:\n%s", endpoint, f.statusCode, f.body),
+	}
+}
+
+func TestParseRegionFromIMDSResponse(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{name: "valid location", body: `{"location":"westus2"}`, want: "westus2"},
+		{name: "location among other fields", body: `{"location":"eastus","name":"vm"}`, want: "eastus"},
+		{name: "maximum length", body: `{"location":"a` + strings.Repeat("b", 61) + `"}`, want: "a" + strings.Repeat("b", 61)},
+		{name: "missing location", body: `{}`, want: ""},
+		{name: "null location", body: `{"location":null}`, want: ""},
+		{name: "trailing hyphen", body: `{"location":"westus-"}`, want: ""},
+		{name: "uppercase", body: `{"location":"WestUS"}`, want: ""},
+		{name: "dot", body: `{"location":"west.us"}`, want: ""},
+		{name: "URL", body: `{"location":"https://westus.example.com"}`, want: ""},
+		{name: "port", body: `{"location":"westus:443"}`, want: ""},
+		{name: "path", body: `{"location":"westus/path"}`, want: ""},
+		{name: "whitespace", body: `{"location":" westus "}`, want: ""},
+		{name: "Unicode", body: `{"location":"westusé"}`, want: ""},
+		{name: "too long", body: `{"location":"a` + strings.Repeat("b", 63) + `"}`, want: ""},
+		{name: "malformed json", body: `not json`, want: ""},
+		{name: "empty body", body: ``, want: ""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := parseRegionFromIMDSResponse([]byte(test.body)); got != test.want {
+				t.Fatalf("parseRegionFromIMDSResponse(%q) = %q, want %q", test.body, got, test.want)
+			}
+		})
+	}
+}
+
+func TestAADInstanceDiscoveryInvalidAutoDetectedRegionFallsBackToGlobal(t *testing.T) {
+	for _, region := range []string{
+		"westus-",
+		"WestUS",
+		"west.us",
+		" https://westus.example.com ",
+		"eastus:443",
+		"eastus/path",
+		"eastusé",
+		"a" + strings.Repeat("b", 63),
+	} {
+		t.Run(region, func(t *testing.T) {
+			t.Setenv(regionName, region)
+			fake := &fakeJSONCaller{}
+			client := Client{fake}
+
+			resp, err := client.AADInstanceDiscovery(context.Background(), Info{
+				Host:   defaultHost,
+				Tenant: "tenant",
+				Region: autoDetectRegion,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fake.gotEndpoint != fmt.Sprintf(aadInstanceDiscoveryEndpoint, defaultHost) {
+				t.Fatalf("got endpoint %q, want global discovery endpoint", fake.gotEndpoint)
+			}
+			if len(resp.Metadata) != 0 || resp.TenantDiscoveryEndpoint != "" {
+				t.Fatalf("invalid auto-detected region must not produce regional metadata: %#v", resp)
+			}
+		})
+	}
+}
+
+func TestIMDSEndpoint(t *testing.T) {
+	if !strings.Contains(imdsEndpoint, "/metadata/instance/compute?api-version=2021-02-01") {
+		t.Errorf("imdsEndpoint should target the compute JSON endpoint, got %q", imdsEndpoint)
+	}
+	if strings.Contains(imdsEndpoint, "/location") {
+		t.Errorf("imdsEndpoint should not use the /location route parameter, got %q", imdsEndpoint)
+	}
+	if strings.Contains(imdsEndpoint, "format=text") {
+		t.Errorf("imdsEndpoint should not request format=text, got %q", imdsEndpoint)
+	}
+}
+
+func TestDetectRegionDoesNotReadNonOKRetryBody(t *testing.T) {
+	transport := &regionTransport{}
+	client := &http.Client{Transport: transport}
+
+	if region := detectRegionWithClient(context.Background(), client, "http://169.254.169.254/metadata/instance/compute"); region != "" {
+		t.Fatalf("detectRegionWithClient() returned %q, want empty region", region)
+	}
+	if len(transport.bodies) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(transport.bodies))
+	}
+	for i, body := range transport.bodies {
+		if body.read {
+			t.Errorf("response body %d was read", i+1)
+		}
+		if !body.closed {
+			t.Errorf("response body %d was not closed", i+1)
+		}
 	}
 }

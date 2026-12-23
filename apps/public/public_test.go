@@ -56,8 +56,15 @@ func fakeBrowserOpenURL(authURL string) error {
 	if redirect == "" {
 		return errors.New("missing redirect param 'redirect_uri'")
 	}
-	// now send the info to our local redirect server
-	resp, err := http.DefaultClient.Get(redirect + fmt.Sprintf("/?state=%s&code=fake_auth_code", state))
+	// Verify response_mode=form_post is requested
+	if q.Get("response_mode") != "form_post" {
+		return errors.New("missing or incorrect response_mode, expected 'form_post'")
+	}
+	// Send POST request with form data (simulating form_post response mode)
+	resp, err := http.DefaultClient.PostForm(redirect, url.Values{
+		"state": []string{state},
+		"code":  []string{"fake_auth_code"},
+	})
 	if err != nil {
 		return err
 	}
@@ -200,6 +207,115 @@ func TestAcquireTokenSilentWithoutAccount(t *testing.T) {
 	}
 }
 
+func TestAcquireTokenSilentForceRefresh(t *testing.T) {
+	const (
+		accessToken = "cached-token"
+		freshToken  = "fresh-token"
+		homeTenant  = "home-tenant"
+		lmo         = "login.microsoftonline.com"
+	)
+	clientInfo := base64.RawStdEncoding.EncodeToString([]byte(
+		fmt.Sprintf(`{"uid":"uid","utid":"%s"}`, homeTenant),
+	))
+	idToken := mock.GetIDToken(homeTenant, fmt.Sprintf(authorityFmt, lmo, homeTenant))
+	mockClient := mock.NewClient()
+	mockClient.AppendResponse(mock.WithBody(mock.GetTenantDiscoveryBody(lmo, homeTenant)))
+	mockClient.AppendResponse(mock.WithBody(mock.GetAccessTokenBody(accessToken, idToken, "refresh-token", clientInfo, 3600, 0)))
+
+	client, err := New("client-id", WithAuthority(fmt.Sprintf(authorityFmt, lmo, homeTenant)),
+		WithHTTPClient(mockClient), WithInstanceDiscovery(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	initial, err := client.AcquireTokenByAuthCode(ctx, "code", "https://localhost", tokenScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := initial.Account
+
+	cached, err := client.AcquireTokenSilent(ctx, tokenScope, WithSilentAccount(account))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached.AccessToken != accessToken || cached.Metadata.TokenSource != TokenSourceCache {
+		t.Fatalf("expected cached access token %q, got %+v", accessToken, cached)
+	}
+
+	mockClient.AppendResponse(mock.WithBody(mock.GetAccessTokenBody(freshToken, idToken, "updated-refresh-token", clientInfo, 3600, 0)),
+		mock.WithCallback(func(req *http.Request) {
+			if err := req.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+			if got := req.PostForm.Get("grant_type"); got != "refresh_token" {
+				t.Fatalf("grant_type = %q, want refresh_token", got)
+			}
+			if got := req.PostForm.Get("refresh_token"); got != "refresh-token" {
+				t.Fatalf("refresh_token = %q, want refresh-token", got)
+			}
+			if _, ok := req.PostForm["force_refresh"]; ok {
+				t.Fatal("force_refresh must not be sent to the authority")
+			}
+		}))
+	refreshed, err := client.AcquireTokenSilent(ctx, tokenScope,
+		WithSilentAccount(account), WithForceRefresh(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed.AccessToken != freshToken || refreshed.Metadata.TokenSource != TokenSourceIdentityProvider {
+		t.Fatalf("expected fresh token %q from identity provider, got %+v", freshToken, refreshed)
+	}
+
+	cached, err = client.AcquireTokenSilent(ctx, tokenScope, WithSilentAccount(account))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached.AccessToken != freshToken || cached.Metadata.TokenSource != TokenSourceCache {
+		t.Fatalf("expected refreshed token %q from cache, got %+v", freshToken, cached)
+	}
+}
+
+func TestAcquireTokenSilentForceRefreshFailure(t *testing.T) {
+	const (
+		accessToken = "cached-token"
+		homeTenant  = "home-tenant"
+		lmo         = "login.microsoftonline.com"
+	)
+	clientInfo := base64.RawStdEncoding.EncodeToString([]byte(
+		fmt.Sprintf(`{"uid":"uid","utid":"%s"}`, homeTenant),
+	))
+	idToken := mock.GetIDToken(homeTenant, fmt.Sprintf(authorityFmt, lmo, homeTenant))
+	mockClient := mock.NewClient()
+	mockClient.AppendResponse(mock.WithBody(mock.GetTenantDiscoveryBody(lmo, homeTenant)))
+	mockClient.AppendResponse(mock.WithBody(mock.GetAccessTokenBody(accessToken, idToken, "refresh-token", clientInfo, 3600, 0)))
+
+	client, err := New("client-id", WithAuthority(fmt.Sprintf(authorityFmt, lmo, homeTenant)),
+		WithHTTPClient(mockClient), WithInstanceDiscovery(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	initial, err := client.AcquireTokenByAuthCode(ctx, "code", "https://localhost", tokenScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mockClient.AppendResponse(mock.WithHTTPStatusCode(http.StatusBadRequest),
+		mock.WithBody([]byte(`{"error":"invalid_grant","error_description":"refresh failed"}`)))
+	result, err := client.AcquireTokenSilent(ctx, tokenScope,
+		WithSilentAccount(initial.Account), WithForceRefresh(true))
+	if err == nil || result.AccessToken != "" {
+		t.Fatalf("expected refresh error without cached fallback, got token %q, error %v", result.AccessToken, err)
+	}
+
+	cached, err := client.AcquireTokenSilent(ctx, tokenScope, WithSilentAccount(initial.Account))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cached.AccessToken != accessToken || cached.Metadata.TokenSource != TokenSourceCache {
+		t.Fatalf("failed refresh must leave existing token %q cached, got %+v", accessToken, cached)
+	}
+}
+
 func TestAcquireTokenByDeviceCode(t *testing.T) {
 	accessToken := "*"
 	expected := accesstokens.DeviceCodeResult{
@@ -306,9 +422,10 @@ func TestAcquireTokenWithTenantID(t *testing.T) {
 					mockClient.AppendResponse(mock.WithBody(mock.GetInstanceDiscoveryBody(lmo, test.tenant)))
 				}
 				mockClient.AppendResponse(mock.WithBody(mock.GetTenantDiscoveryBody(lmo, test.tenant)))
-				if method == "devicecode" {
+				switch method {
+				case "devicecode":
 					mockClient.AppendResponse(mock.WithBody([]byte(`{"device_code":"...","expires_in":600}`)))
-				} else if method == "password" {
+				case "password":
 					// user realm metadata
 					mockClient.AppendResponse(mock.WithBody([]byte(`{"account_type":"Managed","cloud_audience_urn":"urn","cloud_instance_name":"...","domain_name":"..."}`)))
 				}
@@ -939,6 +1056,7 @@ func TestWithDomainHint(t *testing.T) {
 
 func TestWithPrompt(t *testing.T) {
 	prompt := shared.PromptCreate
+	defaultPrompt := shared.PromptSelectAccount
 	client, err := New("client-id")
 	if err != nil {
 		t.Fatal(err)
@@ -949,16 +1067,30 @@ func TestWithPrompt(t *testing.T) {
 	for _, expectPrompt := range []bool{true, false} {
 		t.Run(fmt.Sprint(expectPrompt), func(t *testing.T) {
 			called := false
-			validate := func(v url.Values) error {
+			expectedInteractive := defaultPrompt.String()
+			if expectPrompt {
+				expectedInteractive = prompt.String()
+			}
+			validateInteractive := func(v url.Values) error {
+				if !v.Has("prompt") {
+					return errors.New("expected a prompt")
+				}
+
+				if actual := v["prompt"]; len(actual) != 1 || actual[0] != expectedInteractive {
+					err = fmt.Errorf(`unexpected prompt "%v"`, actual[0])
+				}
+				return err
+			}
+			validateAuthCodeURL := func(v url.Values) error {
 				if !v.Has("prompt") {
 					if !expectPrompt {
 						return nil
 					}
 					return errors.New("expected a prompt")
-				} else if !expectPrompt {
+				}
+				if !expectPrompt {
 					return fmt.Errorf("expected no prompt, got %v", v["prompt"][0])
 				}
-
 				if actual := v["prompt"]; len(actual) != 1 || actual[0] != prompt.String() {
 					err = fmt.Errorf(`unexpected prompt "%v"`, actual[0])
 				}
@@ -974,7 +1106,7 @@ func TestWithPrompt(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if err = validate(query); err != nil {
+				if err = validateInteractive(query); err != nil {
 					t.Fatal(err)
 					return err
 				}
@@ -999,7 +1131,7 @@ func TestWithPrompt(t *testing.T) {
 				var parsed *url.URL
 				parsed, err = url.Parse(u)
 				if err == nil {
-					err = validate(parsed.Query())
+					err = validateAuthCodeURL(parsed.Query())
 				}
 			}
 			if err != nil {
@@ -1135,7 +1267,14 @@ func TestAcquireTokenSilentWithRefreshOnIsExpired(t *testing.T) {
 	mockClient := mock.NewClient()
 	mockClient.AppendResponse(mock.WithBody(mock.GetTenantDiscoveryBody(lmo, "common")))
 	mockClient.AppendResponse(mock.WithBody(mock.GetAccessTokenBody(accessToken, mock.GetIDToken(homeTenant, fmt.Sprintf(authorityFmt, lmo, homeTenant)), "rt", clientInfo, 36000, 1000)))
-	mockClient.AppendResponse(mock.WithBody(mock.GetAccessTokenBody("new-"+accessToken, mock.GetIDToken(homeTenant, fmt.Sprintf(authorityFmt, lmo, homeTenant)), "rt", clientInfo, 36000, 1000)))
+	mockClient.AppendResponse(mock.WithBody(mock.GetAccessTokenBody("new-"+accessToken, mock.GetIDToken(homeTenant, fmt.Sprintf(authorityFmt, lmo, homeTenant)), "rt", clientInfo, 36000, 1000)), mock.WithCallback(func(req *http.Request) {
+		if err := req.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		if got := req.Form.Get("grant_type"); got != "refresh_token" {
+			t.Fatalf("expected refresh token grant, got %q", got)
+		}
+	}))
 
 	client, err := New("common",
 		WithAuthority(fmt.Sprintf(authorityFmt, lmo, "common")),
