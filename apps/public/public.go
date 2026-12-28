@@ -21,9 +21,6 @@ Base.AuthParams is a copy that is free to be manipulated here.
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/url"
@@ -714,7 +711,7 @@ func (pca Client) AcquireTokenInteractive(ctx context.Context, scopes []string, 
 	}
 	// the code verifier is a random 32-byte sequence that's been base-64 encoded without padding.
 	// it's used to prevent MitM attacks during auth code flow, see https://tools.ietf.org/html/rfc7636
-	cv, challenge, err := codeVerifier()
+	cv, challenge, err := shared.CodeVerifier()
 	if err != nil {
 		return AuthResult{}, err
 	}
@@ -815,19 +812,4 @@ func (pca Client) browserLogin(ctx context.Context, redirectURI *url.URL, params
 		authCode:    res.Code,
 		redirectURI: srv.Addr,
 	}, nil
-}
-
-// creates a code verifier string along with its SHA256 hash which
-// is used as the challenge when requesting an auth code.
-// used in interactive auth flow for PKCE.
-func codeVerifier() (codeVerifier string, challenge string, err error) {
-	cvBytes := make([]byte, 32)
-	if _, err = rand.Read(cvBytes); err != nil {
-		return
-	}
-	codeVerifier = base64.RawURLEncoding.EncodeToString(cvBytes)
-	// for PKCE, create a hash of the code verifier
-	cvh := sha256.Sum256([]byte(codeVerifier))
-	challenge = base64.RawURLEncoding.EncodeToString(cvh[:])
-	return
 }
