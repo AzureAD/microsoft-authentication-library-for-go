@@ -564,7 +564,8 @@ func (b Client) AuthResultFromToken(ctx context.Context, authParams authority.Au
 		return AuthResult{}, err
 	}
 	ar, err := NewAuthResult(token, account)
-	if err == nil && b.cacheAccessor != nil {
+	// b.manager doesn't hold on-behalf-of tokens, so there is nothing to export for that flow.
+	if err == nil && b.cacheAccessor != nil && authParams.AuthorizationType != authority.ATOnBehalfOf {
 		err = b.cacheAccessor.Export(ctx, b.manager, cache.ExportHints{PartitionKey: key})
 	}
 	if err != nil {
