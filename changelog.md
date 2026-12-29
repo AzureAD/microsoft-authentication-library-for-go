@@ -2,6 +2,8 @@ This library uses GitHub releases to document the changelog. See https://github.
 
 ## Unreleased
 
+- Raised the minimum supported Go version to 1.25. Go 1.24 and earlier are no longer supported.
+
 OIDC discovery issuer validation now accepts a cross-host regional Microsoft issuer
 only when the authority host exactly matches a built-in trusted Microsoft host
 (case-insensitively, ignoring one optional final DNS root dot on the authority
@@ -16,4 +18,4 @@ Built-in Microsoft authorities reject cross-host `ciamlogin.com` issuers even wh
 listed as aliases. Same-host, other alias, trusted nonregional issuer, and
 reverse-direction regional authority behavior is otherwise unchanged. Rejected
 metadata is not returned or cached as accepted endpoints. These are issuer-policy
-behavior changes, not a claim of a complete credential-theft vulnerability fix.
+behavior changes.

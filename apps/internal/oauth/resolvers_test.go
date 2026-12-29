@@ -502,7 +502,7 @@ func TestResolveEndpoints_IssuerPolicyRejectionRecovery(t *testing.T) {
 		name, host, issuer string
 	}{
 		{"custom regional issuer", "custom.example.com", "eastus.login.microsoftonline.com"},
-		{"Microsoft CIAM issuer", "login.microsoftonline.com", "attacker.onmicrosoft.com.ciamlogin.com"},
+		{"Microsoft CIAM issuer", "login.microsoftonline.com", "contoso.onmicrosoft.com.ciamlogin.com"},
 		{"multiple regional labels", "login.microsoftonline.com", "evil.eastus.login.microsoftonline.com"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
