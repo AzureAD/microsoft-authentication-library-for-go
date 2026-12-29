@@ -248,7 +248,12 @@ func TestCacheIOErrors(t *testing.T) {
 				t.Fatalf(`expected "%v", got "%v"`, expected, actual)
 			}
 			_, actual = client.AcquireTokenOnBehalfOf(ctx, AcquireTokenOnBehalfOfParameters{Credential: &accesstokens.Credential{Secret: "..."}, Scopes: testScopes})
-			if !errors.Is(actual, expected) {
+			// on-behalf-of requests don't export the cache
+			if export {
+				if actual != nil {
+					t.Fatal(actual)
+				}
+			} else if !errors.Is(actual, expected) {
 				t.Fatalf(`expected "%v", got "%v"`, expected, actual)
 			}
 			_, actual = client.AuthResultFromToken(ctx, authority.AuthParams{AuthnScheme: &authority.BearerAuthenticationScheme{}}, accesstokens.TokenResponse{})
@@ -335,6 +340,28 @@ func (c *partitionKeyCache) Export(_ context.Context, _ cache.Marshaler, hints c
 func (c *partitionKeyCache) Replace(_ context.Context, _ cache.Unmarshaler, hints cache.ReplaceHints) error {
 	c.replaceKeys = append(c.replaceKeys, hints.PartitionKey)
 	return nil
+}
+
+func TestOnBehalfOfDoesNotExportCache(t *testing.T) {
+	ctx := context.Background()
+	c := &partitionKeyCache{}
+	client := fakeClient(t, WithCacheAccessor(c))
+	_, err := client.AcquireTokenByAuthCode(ctx, AcquireTokenAuthCodeParameters{AppType: accesstokens.ATConfidential, Scopes: testScopes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exports := len(c.exportKeys)
+	_, err = client.AcquireTokenOnBehalfOf(ctx, AcquireTokenOnBehalfOfParameters{
+		Credential:    &accesstokens.Credential{Secret: "..."},
+		Scopes:        testScopes,
+		UserAssertion: "assertion",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.exportKeys) != exports {
+		t.Fatalf("unexpected export with partition key %q", c.exportKeys[len(c.exportKeys)-1])
+	}
 }
 
 // TestAccountCachePartitionKey verifies that Account() calls cache.Replace with the
