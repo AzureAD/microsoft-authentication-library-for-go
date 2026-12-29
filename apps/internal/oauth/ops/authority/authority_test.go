@@ -915,6 +915,33 @@ func TestTenantDiscoveryValidateIssuer(t *testing.T) {
 	}
 }
 
+func TestNewInfoFromAuthorityURIHostCasing(t *testing.T) {
+	for _, authority := range []string{
+		"https://LOGIN.MICROSOFTONLINE.COM/tenant",
+		"https://login.m\u0130crosoftonline.com/tenant", // U+0130 lowercases to "i"
+		"https://login.microsoftonline.com/to\u212Aen",  // U+212A lowercases to "k"
+	} {
+		t.Run(authority, func(t *testing.T) {
+			info, err := NewInfoFromAuthorityURI(authority, true, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			u, err := url.Parse(info.CanonicalAuthorityURI)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.EqualFold(u.Host, info.Host) {
+				t.Errorf("CanonicalAuthorityURI host %q doesn't match Host %q", u.Host, info.Host)
+			}
+			for _, r := range info.CanonicalAuthorityURI {
+				if r > 127 {
+					t.Errorf("unexpected non-ASCII rune in %q", info.CanonicalAuthorityURI)
+				}
+			}
+		})
+	}
+}
+
 func TestTrustedHost(t *testing.T) {
 	tests := []struct {
 		host          string

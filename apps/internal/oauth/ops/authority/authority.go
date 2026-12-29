@@ -18,6 +18,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -514,7 +516,14 @@ type Info struct {
 // NewInfoFromAuthorityURI creates an AuthorityInfo instance from the authority URL provided.
 func NewInfoFromAuthorityURI(authority string, validateAuthority bool, instanceDiscoveryDisabled bool) (Info, error) {
 
-	cannonicalAuthority := authority
+	// Lowercasing below maps a few non-ASCII letters to ASCII. Apply that mapping first so
+	// CanonicalAuthorityURI and Host always name the same host.
+	cannonicalAuthority := strings.Map(func(r rune) rune {
+		if lower := unicode.ToLower(r); r >= utf8.RuneSelf && lower < utf8.RuneSelf {
+			return lower
+		}
+		return r
+	}, authority)
 
 	// suffix authority with / if it doesn't have one
 	if !strings.HasSuffix(cannonicalAuthority, "/") {
