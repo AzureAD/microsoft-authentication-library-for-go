@@ -113,7 +113,8 @@ func WithHTTPClient(httpClient ops.HTTPClient) Option {
 	}
 }
 
-// WithInstanceDiscovery set to false to disable authority validation (to support private cloud scenarios)
+// WithInstanceDiscovery set to false to disable authority validation (to support private cloud scenarios).
+// When it's disabled, the client doesn't validate the configured authority, so use only an authority you trust.
 func WithInstanceDiscovery(enabled bool) Option {
 	return func(o *clientOptions) {
 		o.disableInstanceDiscovery = !enabled

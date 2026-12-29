@@ -355,7 +355,8 @@ func WithX5C() Option {
 	}
 }
 
-// WithInstanceDiscovery set to false to disable authority validation (to support private cloud scenarios)
+// WithInstanceDiscovery set to false to disable authority validation (to support private cloud scenarios).
+// When it's disabled, the client doesn't validate the configured authority, so use only an authority you trust.
 func WithInstanceDiscovery(enabled bool) Option {
 	return func(o *clientOptions) {
 		o.disableInstanceDiscovery = !enabled
@@ -373,6 +374,8 @@ func WithInstanceDiscovery(enabled bool) Option {
 // Auto-detection works on a limited number of Azure artifacts (VMs, Azure functions).
 // If auto-detection fails, the non-regional endpoint will be used.
 // If an invalid region name is provided, the non-regional endpoint MIGHT be used or the token request MIGHT fail.
+//
+// The regional endpoint is derived from the authority host. Always configure an authority that you trust.
 func WithAzureRegion(val string) Option {
 	return func(o *clientOptions) {
 		if val != "" {
