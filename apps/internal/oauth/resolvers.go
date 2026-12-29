@@ -161,6 +161,15 @@ func (m *authorityEndpoint) openIDConfigurationEndpoint(ctx context.Context, aut
 		return fmt.Sprintf("https://%s/dstsv2/%s/v2.0/.well-known/openid-configuration", authorityInfo.Host, authority.DSTSTenant), authorityInfo.InstanceDiscoveryMetadata, nil
 
 	} else if authorityInfo.ValidateAuthority && !authority.TrustedHost(authorityInfo.Host) {
+		if authorityInfo.Region != "" {
+			// With a region, AADInstanceDiscovery doesn't ask about the host, so ask without one first.
+			global := authorityInfo
+			global.Region = ""
+			_, err := m.rest.Authority().AADInstanceDiscovery(ctx, global)
+			if err != nil && strings.HasPrefix(err.Error(), "invalid_instance:") {
+				return "", nil, err
+			}
+		}
 		resp, err := m.rest.Authority().AADInstanceDiscovery(ctx, authorityInfo)
 		if err != nil {
 			return "", nil, err
