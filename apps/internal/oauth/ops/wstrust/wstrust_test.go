@@ -36,7 +36,7 @@ type fakeXMLCaller struct {
 	gotEndpoint string
 	gotQV       url.Values
 	gotHeaders  http.Header
-	gotBody     interface{}
+	gotBody     string
 	gotResp     interface{}
 }
 
@@ -110,54 +110,52 @@ func (f *fakeXMLCaller) compareXML(endpoint string, resp interface{}) error {
 	return nil
 }
 
-var replaceURNRE = regexp.MustCompile(`urn:uuid:.*</was:messageID>`)
+// Message and token IDs and the security timestamps change on every request.
+var soapUUID = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
+var soapTimestamp = regexp.MustCompile(`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z`)
 
-func (f *fakeXMLCaller) compareSOAP(action, endpoint string, body, resp interface{}) error {
+func (f *fakeXMLCaller) compareSOAP(action, endpoint, body string, resp interface{}) error {
 	if err := f.compareBase(endpoint, http.Header{}, nil, resp); err != nil {
 		return err
 	}
 
 	if f.gotAction != action {
-		return fmt.Errorf("got endpoint == %s, want endpoint == %s", f.gotEndpoint, endpoint)
+		return fmt.Errorf("got action == %s, want action == %s", f.gotAction, action)
 	}
 
-	// Removes a uuid that will change every time.
-	// example: `urn:uuid:373ea2fa-d586-4cad-8bb8-10392ddbb5c6</wsa:messageID>``
-	bodyStr := replaceURNRE.ReplaceAllString(body.(string), `</was:messageID>`)
-	gotBodyStr := replaceURNRE.ReplaceAllString(body.(string), `</was:messageID>`)
-
-	if diff := diff.Diff(
-		strings.ReplaceAll(bodyStr, ">", ">\n"),    // So we can do a line by line comparison
-		strings.ReplaceAll(gotBodyStr, ">", ">\n"), // So we can do a line by line comparison
-	); diff != "" {
+	normalize := func(s string) string {
+		s = soapUUID.ReplaceAllString(s, "UUID")
+		s = soapTimestamp.ReplaceAllString(s, "TIMESTAMP")
+		return strings.ReplaceAll(s, ">", ">\n")
+	}
+	if diff := diff.Diff(normalize(body), normalize(f.gotBody)); diff != "" {
 		return fmt.Errorf("body -want/+got:\n%s", diff)
 	}
 	return nil
 }
 
 func TestMex(t *testing.T) {
+	const endpoint = "https://sts.example.com/mex"
 	tests := []struct {
-		desc                  string
-		err                   bool
-		createErr             bool
-		newFromDef            func(d defs.Definitions) (defs.MexDocument, error)
-		federationMetadataURL string
+		desc       string
+		commErr    bool
+		wantErr    string
+		newFromDef func(d defs.Definitions) (defs.MexDocument, error)
 	}{
 		{
-			desc: "Error: comm returns error",
-			err:  true,
+			desc:    "Error: comm returns error",
+			commErr: true,
+			wantErr: "error",
 		},
 		{
-			desc:                  "Definition was bad",
-			federationMetadataURL: "",
+			desc:    "Definition was bad",
+			wantErr: "bad definition",
 			newFromDef: func(d defs.Definitions) (defs.MexDocument, error) {
-				return defs.MexDocument{}, errors.New("error")
+				return defs.MexDocument{}, errors.New("bad definition")
 			},
-			err: true,
 		},
 		{
-			desc:                  "Success",
-			federationMetadataURL: "",
+			desc: "Success",
 			newFromDef: func(d defs.Definitions) (defs.MexDocument, error) {
 				return defs.MexDocument{}, nil
 			},
@@ -169,26 +167,22 @@ func TestMex(t *testing.T) {
 	for _, test := range tests {
 		newFromDef = test.newFromDef
 
-		fake := &fakeXMLCaller{err: test.err}
+		fake := &fakeXMLCaller{err: test.commErr}
 		client := Client{Comm: fake}
 
-		// We don't care about the result, that is just a translation from the XML handled
-		// in the comm package via wstrust.CreateWsTrustMexDocumentFromDef().
-		// We care only that the comm package got what the right inputs.
-		_, err := client.Mex(context.Background(), "http://something")
-		switch {
-		case err == nil && test.err:
-			t.Errorf("TestMex(%s): got err == nil , want err != nil", test.desc)
-			continue
-		case err != nil && !test.err:
-			t.Errorf("TestMex(%s): got err == %s , want err == nil", test.desc, err)
-			continue
-		case err != nil:
-			continue
+		_, err := client.Mex(context.Background(), endpoint)
+		if test.wantErr != "" {
+			if err == nil || err.Error() != test.wantErr {
+				t.Errorf("TestMex(%s): got error %v, want %q", test.desc, err, test.wantErr)
+			}
+		} else if err != nil {
+			t.Errorf("TestMex(%s): got unexpected error %v", test.desc, err)
 		}
 
-		if err := fake.compareXML("http://something", &defs.Definitions{}); err != nil {
-			t.Errorf("TestMex(%s): %s", test.desc, err)
+		if !test.commErr {
+			if err := fake.compareXML(endpoint, &defs.Definitions{}); err != nil {
+				t.Errorf("TestMex(%s): %s", test.desc, err)
+			}
 		}
 	}
 }
@@ -217,10 +211,10 @@ func TestSAMLTokenInfo(t *testing.T) {
 			desc:              "Error: comm returns error",
 			err:               true,
 			commErr:           true,
-			endpoint:          defs.Endpoint{Version: defs.Trust13, URL: "upEndpoint"},
+			endpoint:          defs.Endpoint{Version: defs.Trust13, URL: "https://sts.example.com/windowstransport"},
 			action:            SoapActionDefault,
 			authorizationType: authority.ATWindowsIntegrated,
-			body:              "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:wsa=\"http://www.w3.org/2005/08/addressing\" xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\"><s:Header><wsa:Action s:mustUnderstand=\"1\">http://docs.oasis-open.org/ws-sx/ws-trust/200512/RST/Issue</wsa:Action><wsa:messageID>urn:uuid:fb8ec65b-f117-468f-b4e8-50c5e802affe</wsa:messageID><wsa:ReplyTo><wsa:Address>http://www.w3.org/2005/08/addressing/anonymous</wsa:Address></wsa:ReplyTo><wsa:To s:mustUnderstand=\"1\">upEndpoint</wsa:To><wsse:Security s:mustUnderstand=\"\" xmlns:wsse=\"\"><wsu:Timestamp wsu:Id=\"\"><wsu:Created></wsu:Created><wsu:Expires></wsu:Expires></wsu:Timestamp><wsse:UsernameToken wsu:Id=\"\"><wsse:Username></wsse:Username><wsse:Password></wsse:Password></wsse:UsernameToken></wsse:Security></s:Header><s:Body><wst:RequestSecurityToken xmlns:wst=\"http://docs.oasis-open.org/ws-sx/ws-trust/200512\"><wsp:AppliesTo xmlns:wsp=\"http://schemas.xmlsoap.org/ws/2004/09/policy\"><wsa:EndpointReference><wsa:Address>urn</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wst:KeyType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Bearer</wst:KeyType><wst:RequestType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Issue</wst:RequestType></wst:RequestSecurityToken></s:Body></s:Envelope>",
+			body:              "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:wsa=\"http://www.w3.org/2005/08/addressing\" xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\"><s:Header><wsa:Action s:mustUnderstand=\"1\">http://docs.oasis-open.org/ws-sx/ws-trust/200512/RST/Issue</wsa:Action><wsa:messageID>urn:uuid:fb8ec65b-f117-468f-b4e8-50c5e802affe</wsa:messageID><wsa:ReplyTo><wsa:Address>http://www.w3.org/2005/08/addressing/anonymous</wsa:Address></wsa:ReplyTo><wsa:To s:mustUnderstand=\"1\">https://sts.example.com/windowstransport</wsa:To><wsse:Security s:mustUnderstand=\"\" xmlns:wsse=\"\"><wsu:Timestamp wsu:Id=\"\"><wsu:Created></wsu:Created><wsu:Expires></wsu:Expires></wsu:Timestamp><wsse:UsernameToken wsu:Id=\"\"><wsse:Username></wsse:Username><wsse:Password></wsse:Password></wsse:UsernameToken></wsse:Security></s:Header><s:Body><wst:RequestSecurityToken xmlns:wst=\"http://docs.oasis-open.org/ws-sx/ws-trust/200512\"><wsp:AppliesTo xmlns:wsp=\"http://schemas.xmlsoap.org/ws/2004/09/policy\"><wsa:EndpointReference><wsa:Address>urn</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wst:KeyType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Bearer</wst:KeyType><wst:RequestType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Issue</wst:RequestType></wst:RequestSecurityToken></s:Body></s:Envelope>",
 			giveResp: defs.SAMLDefinitions{
 				Body: defs.Body{
 					RequestSecurityTokenResponseCollection: defs.RequestSecurityTokenResponseCollection{
@@ -244,10 +238,10 @@ func TestSAMLTokenInfo(t *testing.T) {
 		{
 			desc:              "Error: Trust2005 endpoint, which isn't supported",
 			err:               true,
-			endpoint:          defs.Endpoint{Version: defs.Trust2005, URL: "upEndpoint"},
+			endpoint:          defs.Endpoint{Version: defs.Trust2005, URL: "https://sts.example.com/windowstransport"},
 			action:            SoapActionDefault,
 			authorizationType: authority.ATWindowsIntegrated,
-			body:              "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:wsa=\"http://www.w3.org/2005/08/addressing\" xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\"><s:Header><wsa:Action s:mustUnderstand=\"1\">http://docs.oasis-open.org/ws-sx/ws-trust/200512/RST/Issue</wsa:Action><wsa:messageID>urn:uuid:fb8ec65b-f117-468f-b4e8-50c5e802affe</wsa:messageID><wsa:ReplyTo><wsa:Address>http://www.w3.org/2005/08/addressing/anonymous</wsa:Address></wsa:ReplyTo><wsa:To s:mustUnderstand=\"1\">upEndpoint</wsa:To><wsse:Security s:mustUnderstand=\"\" xmlns:wsse=\"\"><wsu:Timestamp wsu:Id=\"\"><wsu:Created></wsu:Created><wsu:Expires></wsu:Expires></wsu:Timestamp><wsse:UsernameToken wsu:Id=\"\"><wsse:Username></wsse:Username><wsse:Password></wsse:Password></wsse:UsernameToken></wsse:Security></s:Header><s:Body><wst:RequestSecurityToken xmlns:wst=\"http://docs.oasis-open.org/ws-sx/ws-trust/200512\"><wsp:AppliesTo xmlns:wsp=\"http://schemas.xmlsoap.org/ws/2004/09/policy\"><wsa:EndpointReference><wsa:Address>urn</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wst:KeyType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Bearer</wst:KeyType><wst:RequestType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Issue</wst:RequestType></wst:RequestSecurityToken></s:Body></s:Envelope>",
+			body:              "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:wsa=\"http://www.w3.org/2005/08/addressing\" xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\"><s:Header><wsa:Action s:mustUnderstand=\"1\">http://docs.oasis-open.org/ws-sx/ws-trust/200512/RST/Issue</wsa:Action><wsa:messageID>urn:uuid:fb8ec65b-f117-468f-b4e8-50c5e802affe</wsa:messageID><wsa:ReplyTo><wsa:Address>http://www.w3.org/2005/08/addressing/anonymous</wsa:Address></wsa:ReplyTo><wsa:To s:mustUnderstand=\"1\">https://sts.example.com/windowstransport</wsa:To><wsse:Security s:mustUnderstand=\"\" xmlns:wsse=\"\"><wsu:Timestamp wsu:Id=\"\"><wsu:Created></wsu:Created><wsu:Expires></wsu:Expires></wsu:Timestamp><wsse:UsernameToken wsu:Id=\"\"><wsse:Username></wsse:Username><wsse:Password></wsse:Password></wsse:UsernameToken></wsse:Security></s:Header><s:Body><wst:RequestSecurityToken xmlns:wst=\"http://docs.oasis-open.org/ws-sx/ws-trust/200512\"><wsp:AppliesTo xmlns:wsp=\"http://schemas.xmlsoap.org/ws/2004/09/policy\"><wsa:EndpointReference><wsa:Address>urn</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wst:KeyType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Bearer</wst:KeyType><wst:RequestType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Issue</wst:RequestType></wst:RequestSecurityToken></s:Body></s:Envelope>",
 			giveResp: defs.SAMLDefinitions{
 				Body: defs.Body{
 					RequestSecurityTokenResponseCollection: defs.RequestSecurityTokenResponseCollection{
@@ -270,10 +264,10 @@ func TestSAMLTokenInfo(t *testing.T) {
 		},
 		{
 			desc:              "Success: SAMLV1 assertion with AuthorizationTypeWindowsIntegratedAuth",
-			endpoint:          defs.Endpoint{Version: defs.Trust13, URL: "upEndpoint"},
+			endpoint:          defs.Endpoint{Version: defs.Trust13, URL: "https://sts.example.com/windowstransport"},
 			action:            SoapActionDefault,
 			authorizationType: authority.ATWindowsIntegrated,
-			body:              "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:wsa=\"http://www.w3.org/2005/08/addressing\" xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\"><s:Header><wsa:Action s:mustUnderstand=\"1\">http://docs.oasis-open.org/ws-sx/ws-trust/200512/RST/Issue</wsa:Action><wsa:messageID>urn:uuid:fb8ec65b-f117-468f-b4e8-50c5e802affe</wsa:messageID><wsa:ReplyTo><wsa:Address>http://www.w3.org/2005/08/addressing/anonymous</wsa:Address></wsa:ReplyTo><wsa:To s:mustUnderstand=\"1\">upEndpoint</wsa:To><wsse:Security s:mustUnderstand=\"\" xmlns:wsse=\"\"><wsu:Timestamp wsu:Id=\"\"><wsu:Created></wsu:Created><wsu:Expires></wsu:Expires></wsu:Timestamp><wsse:UsernameToken wsu:Id=\"\"><wsse:Username></wsse:Username><wsse:Password></wsse:Password></wsse:UsernameToken></wsse:Security></s:Header><s:Body><wst:RequestSecurityToken xmlns:wst=\"http://docs.oasis-open.org/ws-sx/ws-trust/200512\"><wsp:AppliesTo xmlns:wsp=\"http://schemas.xmlsoap.org/ws/2004/09/policy\"><wsa:EndpointReference><wsa:Address>urn</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wst:KeyType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Bearer</wst:KeyType><wst:RequestType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Issue</wst:RequestType></wst:RequestSecurityToken></s:Body></s:Envelope>",
+			body:              "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:wsa=\"http://www.w3.org/2005/08/addressing\" xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\"><s:Header><wsa:Action s:mustUnderstand=\"1\">http://docs.oasis-open.org/ws-sx/ws-trust/200512/RST/Issue</wsa:Action><wsa:messageID>urn:uuid:fb8ec65b-f117-468f-b4e8-50c5e802affe</wsa:messageID><wsa:ReplyTo><wsa:Address>http://www.w3.org/2005/08/addressing/anonymous</wsa:Address></wsa:ReplyTo><wsa:To s:mustUnderstand=\"1\">https://sts.example.com/windowstransport</wsa:To><wsse:Security s:mustUnderstand=\"\" xmlns:wsse=\"\"><wsu:Timestamp wsu:Id=\"\"><wsu:Created></wsu:Created><wsu:Expires></wsu:Expires></wsu:Timestamp><wsse:UsernameToken wsu:Id=\"\"><wsse:Username></wsse:Username><wsse:Password></wsse:Password></wsse:UsernameToken></wsse:Security></s:Header><s:Body><wst:RequestSecurityToken xmlns:wst=\"http://docs.oasis-open.org/ws-sx/ws-trust/200512\"><wsp:AppliesTo xmlns:wsp=\"http://schemas.xmlsoap.org/ws/2004/09/policy\"><wsa:EndpointReference><wsa:Address>urn</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wst:KeyType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Bearer</wst:KeyType><wst:RequestType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Issue</wst:RequestType></wst:RequestSecurityToken></s:Body></s:Envelope>",
 			giveResp: defs.SAMLDefinitions{
 				Body: defs.Body{
 					RequestSecurityTokenResponseCollection: defs.RequestSecurityTokenResponseCollection{
@@ -299,7 +293,19 @@ func TestSAMLTokenInfo(t *testing.T) {
 			endpoint:          defs.Endpoint{Version: defs.Trust13, URL: "https://sts.example.com/usernamemixed"},
 			action:            SoapActionDefault,
 			authorizationType: authority.ATUsernamePassword,
-			body:              "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:wsa=\"http://www.w3.org/2005/08/addressing\" xmlns:wsu=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\"><s:Header><wsa:Action s:mustUnderstand=\"1\">http://docs.oasis-open.org/ws-sx/ws-trust/200512/RST/Issue</wsa:Action><wsa:messageID>urn:uuid:fb8ec65b-f117-468f-b4e8-50c5e802affe</wsa:messageID><wsa:ReplyTo><wsa:Address>http://www.w3.org/2005/08/addressing/anonymous</wsa:Address></wsa:ReplyTo><wsa:To s:mustUnderstand=\"1\">https://sts.example.com/usernamemixed</wsa:To><wsse:Security s:mustUnderstand=\"\" xmlns:wsse=\"\"><wsu:Timestamp wsu:Id=\"\"><wsu:Created></wsu:Created><wsu:Expires></wsu:Expires></wsu:Timestamp><wsse:UsernameToken wsu:Id=\"\"><wsse:Username></wsse:Username><wsse:Password></wsse:Password></wsse:UsernameToken></wsse:Security></s:Header><s:Body><wst:RequestSecurityToken xmlns:wst=\"http://docs.oasis-open.org/ws-sx/ws-trust/200512\"><wsp:AppliesTo xmlns:wsp=\"http://schemas.xmlsoap.org/ws/2004/09/policy\"><wsa:EndpointReference><wsa:Address>urn</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wst:KeyType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Bearer</wst:KeyType><wst:RequestType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Issue</wst:RequestType></wst:RequestSecurityToken></s:Body></s:Envelope>",
+			body: `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsa="http://www.w3.org/2005/08/addressing" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">` +
+				`<s:Header><wsa:Action s:mustUnderstand="1">http://docs.oasis-open.org/ws-sx/ws-trust/200512/RST/Issue</wsa:Action>` +
+				`<wsa:messageID>urn:uuid:UUID</wsa:messageID>` +
+				`<wsa:ReplyTo><wsa:Address>http://www.w3.org/2005/08/addressing/anonymous</wsa:Address></wsa:ReplyTo>` +
+				`<wsa:To s:mustUnderstand="1">https://sts.example.com/usernamemixed</wsa:To>` +
+				`<wsse:Security s:mustUnderstand="1" xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">` +
+				`<wsu:Timestamp wsu:Id="MSATimeStamp"><wsu:Created>TIMESTAMP</wsu:Created><wsu:Expires>TIMESTAMP</wsu:Expires></wsu:Timestamp>` +
+				`<wsse:UsernameToken wsu:Id="UnPwSecTok13-UUID"><wsse:Username>username</wsse:Username><wsse:Password>password</wsse:Password></wsse:UsernameToken>` +
+				`</wsse:Security></s:Header><s:Body>` +
+				`<wst:RequestSecurityToken xmlns:wst="http://docs.oasis-open.org/ws-sx/ws-trust/200512">` +
+				`<wsp:AppliesTo xmlns:wsp="http://schemas.xmlsoap.org/ws/2004/09/policy"><wsa:EndpointReference><wsa:Address>urn</wsa:Address></wsa:EndpointReference></wsp:AppliesTo>` +
+				`<wst:KeyType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Bearer</wst:KeyType>` +
+				`<wst:RequestType>http://docs.oasis-open.org/ws-sx/ws-trust/200512/Issue</wst:RequestType></wst:RequestSecurityToken></s:Body></s:Envelope>`,
 			giveResp: defs.SAMLDefinitions{
 				Body: defs.Body{
 					RequestSecurityTokenResponseCollection: defs.RequestSecurityTokenResponseCollection{
@@ -349,31 +355,46 @@ func TestSAMLTokenInfo(t *testing.T) {
 	}
 }
 
-func TestSAMLTokenInfoRequiresHTTPSForUsernamePassword(t *testing.T) {
-	authParams := authority.AuthParams{
-		AuthorizationType: authority.ATUsernamePassword,
-		Username:          "username",
-		Password:          "canary-password",
+func TestEndpointRequiresHTTPS(t *testing.T) {
+	ctx := context.Background()
+	samlTokenInfo := func(authType authority.AuthorizeType) func(Client, string) error {
+		return func(client Client, endpointURL string) error {
+			params := authority.AuthParams{AuthorizationType: authType, Username: "username", Password: "password"}
+			_, err := client.SAMLTokenInfo(ctx, params, "urn", defs.Endpoint{Version: defs.Trust13, URL: endpointURL})
+			return err
+		}
 	}
-	for _, endpointURL := range []string{
-		"http://127.0.0.1:9/internal-canary",
-		"http://sts.example.com/usernamemixed",
-		"https:missing-host",
-		"not-a-url",
+
+	for _, flow := range []struct {
+		name string
+		call func(Client, string) error
+	}{
+		{"MEX", func(client Client, endpointURL string) error {
+			_, err := client.Mex(ctx, endpointURL)
+			return err
+		}},
+		{"Windows integrated", samlTokenInfo(authority.ATWindowsIntegrated)},
+		{"username/password", samlTokenInfo(authority.ATUsernamePassword)},
 	} {
-		t.Run(endpointURL, func(t *testing.T) {
-			fake := &fakeXMLCaller{}
-			client := Client{Comm: fake}
-			_, err := client.SAMLTokenInfo(context.Background(), authParams, "urn", defs.Endpoint{Version: defs.Trust13, URL: endpointURL})
-			if err == nil {
-				t.Fatal("expected an error for a non-HTTPS endpoint")
-			}
-			if !strings.Contains(err.Error(), "HTTPS") {
-				t.Errorf("expected HTTPS validation error, got %v", err)
-			}
-			if fake.gotEndpoint != "" {
-				t.Errorf("SOAP request sent to %q despite invalid endpoint", fake.gotEndpoint)
-			}
-		})
+		for _, test := range []struct {
+			name, endpointURL, wantErr string
+		}{
+			{"HTTP", "http://sts.example.com/trust", "must be an HTTPS URL"},
+			{"relative", "/trust", "must be an HTTPS URL"},
+			{"missing host", "https:///trust", "must be an HTTPS URL"},
+			{"port without host", "https://:443/trust", "must be an HTTPS URL"},
+			{"malformed", "https://[", "endpoint URL:"},
+		} {
+			t.Run(flow.name+"/"+test.name, func(t *testing.T) {
+				fake := &fakeXMLCaller{}
+				err := flow.call(Client{Comm: fake}, test.endpointURL)
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+					t.Errorf("expected validation error containing %q, got %v", test.wantErr, err)
+				}
+				if fake.gotResp != nil {
+					t.Errorf("transport called with rejected endpoint %q", fake.gotEndpoint)
+				}
+			})
+		}
 	}
 }

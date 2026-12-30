@@ -42,8 +42,12 @@ type Client struct {
 // to be pulled apart and until then I have this hack in.
 var newFromDef = defs.NewFromDef
 
-// Mex provides metadata about a wstrust service.
+// Mex provides metadata about a wstrust service. The metadata URL must use HTTPS.
 func (c Client) Mex(ctx context.Context, federationMetadataURL string) (defs.MexDocument, error) {
+	if err := validateHTTPSEndpoint(federationMetadataURL, "WS-Trust MEX endpoint"); err != nil {
+		return defs.MexDocument{}, err
+	}
+
 	resp := defs.Definitions{}
 	err := c.Comm.XMLCall(
 		ctx,
@@ -59,6 +63,17 @@ func (c Client) Mex(ctx context.Context, federationMetadataURL string) (defs.Mex
 	return newFromDef(resp)
 }
 
+func validateHTTPSEndpoint(endpointURL, name string) error {
+	u, err := url.Parse(endpointURL)
+	if err != nil {
+		return fmt.Errorf("invalid %s URL: %w", name, err)
+	}
+	if u.Scheme != "https" || u.Hostname() == "" {
+		return fmt.Errorf("%s must be an HTTPS URL", name)
+	}
+	return nil
+}
+
 const (
 	SoapActionDefault = "http://docs.oasis-open.org/ws-sx/ws-trust/200512/RST/Issue"
 
@@ -72,31 +87,28 @@ const (
 )
 
 // SAMLTokenInfo provides SAML information that is used to generate a SAML token.
+// The endpoint URL must use HTTPS.
 func (c Client) SAMLTokenInfo(ctx context.Context, authParameters authority.AuthParams, cloudAudienceURN string, endpoint defs.Endpoint) (SamlTokenInfo, error) {
 	var wsTrustRequestMessage string
 	var err error
 
 	switch authParameters.AuthorizationType {
 	case authority.ATWindowsIntegrated:
-		wsTrustRequestMessage, err = endpoint.BuildTokenRequestMessageWIA(cloudAudienceURN)
-		if err != nil {
+		if err := validateHTTPSEndpoint(endpoint.URL, "WS-Trust Windows integrated authentication endpoint"); err != nil {
 			return SamlTokenInfo{}, err
 		}
+		wsTrustRequestMessage, err = endpoint.BuildTokenRequestMessageWIA(cloudAudienceURN)
 	case authority.ATUsernamePassword:
-		u, err := url.Parse(endpoint.URL)
-		if err != nil {
-			return SamlTokenInfo{}, fmt.Errorf("invalid WS-Trust username/password endpoint URL: %w", err)
-		}
-		if u.Scheme != "https" || u.Host == "" {
-			return SamlTokenInfo{}, errors.New("WS-Trust username/password endpoint must be an HTTPS URL")
+		if err := validateHTTPSEndpoint(endpoint.URL, "WS-Trust username/password endpoint"); err != nil {
+			return SamlTokenInfo{}, err
 		}
 		wsTrustRequestMessage, err = endpoint.BuildTokenRequestMessageUsernamePassword(
 			cloudAudienceURN, authParameters.Username, authParameters.Password)
-		if err != nil {
-			return SamlTokenInfo{}, err
-		}
 	default:
 		return SamlTokenInfo{}, fmt.Errorf("unknown auth type %v", authParameters.AuthorizationType)
+	}
+	if err != nil {
+		return SamlTokenInfo{}, err
 	}
 
 	var soapAction string
