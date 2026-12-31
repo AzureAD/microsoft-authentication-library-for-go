@@ -139,6 +139,22 @@ Acquiring tokens with MSAL Go follows this general pattern. There might be some 
 `confidential.CertFromPEM` loads a certificate and an **unencrypted** private key from PEM data for
 use with `NewCredFromCert`.
 
+With Go 1.27+ and a Go cryptographic module that supports ML-DSA,
+the same APIs accept ML-DSA-44, ML-DSA-65 and ML-DSA-87. MSAL selects the
+algorithm from the matched leaf's public key and signs the assertion with pure
+ML-DSA (empty context). The `x5t#S256` header is the unpadded base64url SHA-256
+digest of the leaf DER. `WithX5C()` still opts in to sending the chain.
+
+For ML-DSA PEM, Go's `crypto/x509` requires an **unencrypted seed-only RFC 9881
+PKCS#8** `PRIVATE KEY` block. Expanded-only and seed-plus-expanded encodings
+aren't supported; neither encrypted PKCS#8 nor PFX is a `CertFromPEM` input.
+An existing `crypto.Signer` can instead be passed directly to `NewCredFromCert`
+if `Public()` returns the matching `*mldsa.PublicKey` and `Sign` supports
+pure ML-DSA. MSAL does not export the private key. The Go 1.25 module minimum
+and RSA/ECDSA behavior are unchanged. Go's frozen FIPS module v1.0.0 does
+not implement ML-DSA. Service support requires a suitable registration; see
+the [trusted live validation instructions](docs/mldsa-live.md).
+
 > **Security note — encrypted PEM is not supported:** `CertFromPEM` rejects legacy RFC 1423
 > encrypted PEM blocks (those with a `DEK-Info` header, e.g. `DEK-Info: DES-EDE3-CBC,...`) with an
 > error. That format relies on a weak key derivation function (a single MD5 iteration) and obsolete
